@@ -13,7 +13,8 @@
 | **双系统菜单** | `kShimC` 图形菜单：第一项 `Android`，第二项 `macOS` |
 | **运行内存** | **`15.03 GB`** 可用（彻底解决 16GB 机型在双系统下回退 6.46GB 问题） |
 | **磁盘空间** | **`455 GiB`** APFS Data 卷（适配 1TB 机型拆分 512GB 给 macOS） |
-| **图形加速** | 原生 **`NativeMetal`（`NativeAdrenoMetalV2`）**，非 `m2v/Turnip` 转译，动画切换顺滑 |
+| **图形加速** | 原生 **`NativeMetal`（`NativeAdrenoMetalV2` `aaaa1f9b`）**，启用 A740 `1x SYSMEM` 默认路由 + 内置 308 条预编译 `.nmir3` 着色器缓存，120Hz 帧准时率达 **97.0%** |
+| **存储与内核** | 原生 UFS 顺序写入 **747.5 MB/s**；合入上游 PR #366 去除内核开发态跟踪与 UBSan 开销；ARMv8 硬件加密 **7/7** 全开 |
 | **音频驱动** | 编译新版 **`ShengAudio.driver`** + `audio=4`，扬声器正常、`coreaudiod` 0% 占用 |
 | **硬件识别** | 芯片显示 **`Qualcomm Snapdragon 8 Gen 2`** + 合规 10 位 Mac 序列号 |
 | **网络与无线** | Wi-Fi（WCN7850）正常、开启 **`awdl0`**（AirDrop 接口）、蓝牙正常 |
@@ -60,9 +61,15 @@
 - **原因**：`osfmk/arm/commpage/commpage.c` 仅在定义了 `__ARM_V8_CRYPTO_EXTENSIONS__` 时置位这 4 项加密特性，而 `BCM2837` 目标未定义该宏，导致 Chrome/Electron/OpenSSL/SSH 全部回退纯软件加解密并显著发热。
 - **解法**：应用 [0003-xnu-armv8-crypto-isar0.patch](patches/UniXNU/0003-xnu-armv8-crypto-isar0.patch)，在 `#else` 分支动态读取硬件寄存器 `ID_AA64ISAR0_EL1` 并同步设置 `commpage`（`kHasARMv8Crypto`）与 `sysctl`。
 
-### 8. 高负载 CPU 飙至 99°C 软温控未介入 & 1.9 万次 `SupportsSiriKey` DT Miss
-- **原因**：原 `ThermalLevel.h` CPU 温控阈值高达 `90°C/95°C/110°C`，且 ADT 根节点缺少 `SupportsSiriKey`。
-- **解法**：应用 [0002-thermal-level-tighter-curve.patch](patches/UniXNU-sheng/0002-thermal-level-tighter-curve.patch) 将 CPU 阶梯调整为 `82°C / 88°C / 93°C`（GPU `78°C / 84°C / 90°C`），并通过新版 [patch_adt.py](scripts/patch_adt.py) 注入 `/SupportsSiriKey = 0`。
+### 8. 1.9 万次 `SupportsSiriKey` DT Miss 与温控策略说明
+- **原因**：ADT 根节点缺少 `SupportsSiriKey` 会触发大量 `dt_miss` 查询；温控方面遵循上游 R12 默认曲线（CPU `90°C/95°C/110°C`，GPU `85°C/90°C/110°C`）以保障满血性能。
+- **解法**：通过 [patch_adt.py](scripts/patch_adt.py) 注入 `/SupportsSiriKey = 0`，将 `SupportsSiriKey` miss 归零；温控保持上游 R12 默认值，不再提前软件降频。
+
+### 9. macOS 27.3 内核开发态跟踪 / UBSan 开销与离线着色器缓存预热
+- **原因**：默认 `DEVELOPMENT` 内核带有 `IOTRACKING` / `IOKITSTATS` / `LOCK_STATS` / `CONFIG_IOTRACE` 与完整 UBSan 开销；同时若未在编译 `NativeAdrenoMetal.bundle` 时提供 macOS 27.3 核心框架 `*.metallib`，`air_cache_entries` 为 0。
+- **解法**：
+  1. 应用 [0004-macos-perf-strip-dev-overhead.patch](patches/UniXNU/0004-macos-perf-strip-dev-overhead.patch)（上游 `UniXNU` PR #366）并以 `CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"` 编译内核；
+  2. 将 `NativeMetal` 升级至上游 `aaaa1f9b`（PR #73），从实机提取桌面核心框架 `*.metallib` 传入 `build-native-metal-plugin.py --os-root` 离线预编译 308 条 `.nmir3` 缓存并清理旧版 `m2v` `Shader Cache.app`。
 
 ---
 
@@ -81,7 +88,9 @@ mi6spro/
 │   │   └── 0001-rootlayout-use-macos-partition.patch
 │   ├── UniXNU/
 │   │   ├── 0001-xnu-16gb-bootstrap-capacity.patch
-│   │   └── 0002-xnu-fmacro-prefix-map.patch
+│   │   ├── 0002-xnu-fmacro-prefix-map.patch
+│   │   ├── 0003-xnu-armv8-crypto-isar0.patch
+│   │   └── 0004-macos-perf-strip-dev-overhead.patch
 │   ├── UniXNU-sheng/
 │   │   └── 0001-bootreset-clear-bootloader-on-clean-restart.patch
 │   └── kShimC4sheng-3OS/
