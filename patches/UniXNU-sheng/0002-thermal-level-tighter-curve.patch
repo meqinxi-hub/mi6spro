@@ -1,0 +1,15 @@
+diff --git a/package/ThermalLevel.h b/package/ThermalLevel.h
+index 0ae61c9..82555ed 100644
+--- a/package/ThermalLevel.h
++++ b/package/ThermalLevel.h
+@@ -62,8 +62,8 @@ struct thermal_level_trip {int32_t mc, hysteresis_mc;};
+ static const uint8_t thermal_level_input_group[THERMAL_LEVEL_INPUTS] SHENG_THERMAL_RO_CONST = {
+     THERMAL_GROUP_CPU_D0, THERMAL_GROUP_CPU_D1, THERMAL_GROUP_CPU_D2, THERMAL_GROUP_GPU
+ };
+-static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{90000, 2000}, {95000, 2000}, {110000, 1000}};
+-static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{85000, 1000}, {90000, 1000}, {110000, 1000}};
++static const struct thermal_level_trip thermal_level_cpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{82000, 2000}, {88000, 2000}, {93000, 2000}};
++static const struct thermal_level_trip thermal_level_gpu_trips[THERMAL_LEVEL_TRIPS] SHENG_THERMAL_RO_CONST = {{78000, 2000}, {84000, 2000}, {90000, 2000}};
+ static inline const struct thermal_level_trip *thermal_level_trips_of(unsigned input)
+ {
+     return thermal_level_input_group[input] == THERMAL_GROUP_GPU ? thermal_level_gpu_trips : thermal_level_cpu_trips;

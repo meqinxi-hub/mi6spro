@@ -56,6 +56,14 @@
 - **原因**：源码目录路径过长导致 `__FILE__` 字符串占用过多 `__cstring` 空间（超出 `0x1db750` 限制）。
 - **解法**：应用 [0002-xnu-fmacro-prefix-map.patch](patches/UniXNU/0002-xnu-fmacro-prefix-map.patch)，添加 `-fmacro-prefix-map=$ROOT/.cache/xnu-work=xnu`。
 
+### 7. ARMv8 硬件加密指令集未暴露（`FEAT_AES=0` / `PMULL=0` / `SHA1=0` / `SHA256=0`）
+- **原因**：`osfmk/arm/commpage/commpage.c` 仅在定义了 `__ARM_V8_CRYPTO_EXTENSIONS__` 时置位这 4 项加密特性，而 `BCM2837` 目标未定义该宏，导致 Chrome/Electron/OpenSSL/SSH 全部回退纯软件加解密并显著发热。
+- **解法**：应用 [0003-xnu-armv8-crypto-isar0.patch](patches/UniXNU/0003-xnu-armv8-crypto-isar0.patch)，在 `#else` 分支动态读取硬件寄存器 `ID_AA64ISAR0_EL1` 并同步设置 `commpage`（`kHasARMv8Crypto`）与 `sysctl`。
+
+### 8. 高负载 CPU 飙至 99°C 软温控未介入 & 1.9 万次 `SupportsSiriKey` DT Miss
+- **原因**：原 `ThermalLevel.h` CPU 温控阈值高达 `90°C/95°C/110°C`，且 ADT 根节点缺少 `SupportsSiriKey`。
+- **解法**：应用 [0002-thermal-level-tighter-curve.patch](patches/UniXNU-sheng/0002-thermal-level-tighter-curve.patch) 将 CPU 阶梯调整为 `82°C / 88°C / 93°C`（GPU `78°C / 84°C / 90°C`），并通过新版 [patch_adt.py](scripts/patch_adt.py) 注入 `/SupportsSiriKey = 0`。
+
 ---
 
 ## 仓库目录结构
