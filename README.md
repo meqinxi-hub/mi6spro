@@ -1,2 +1,102 @@
-# mi6spro
-小米平板6spro 黑苹果参数
+# Xiaomi Pad 6S Pro (`sheng`) 16GB RAM + 1TB 双系统黑苹果全套方案
+
+本仓库记录并开源了 **小米平板 6S Pro（代号 `sheng`，骁龙 8 Gen 2 / Adreno 740，16GB 内存 + 1TB 存储）** 运行 **Android + macOS 27.3 (`26C5035r`) 双系统** 的完整调优方案、内核/驱动补丁、打包脚本与踩坑排查经验。
+
+上游核心底座基于 [`zus12873/unixnu-huanmeng`](https://github.com/zus12873/unixnu-huanmeng)（幻梦整合分支，基于 `UniXNU` 主线）以及 [`KuriyamaMirai08/kShimC4sheng-3OS`](https://github.com/KuriyamaMirai08/kShimC4sheng-3OS) 双系统引导框架。
+
+---
+
+## 实机达成效果
+
+| 项目 | 实机状态 |
+| :--- | :--- |
+| **双系统菜单** | `kShimC` 图形菜单：第一项 `Android`，第二项 `macOS` |
+| **运行内存** | **`15.03 GB`** 可用（彻底解决 16GB 机型在双系统下回退 6.46GB 问题） |
+| **磁盘空间** | **`455 GiB`** APFS Data 卷（适配 1TB 机型拆分 512GB 给 macOS） |
+| **图形加速** | 原生 **`NativeMetal`（`NativeAdrenoMetalV2`）**，非 `m2v/Turnip` 转译，动画切换顺滑 |
+| **音频驱动** | 编译新版 **`ShengAudio.driver`** + `audio=4`，扬声器正常、`coreaudiod` 0% 占用 |
+| **硬件识别** | 芯片显示 **`Qualcomm Snapdragon 8 Gen 2`** + 合规 10 位 Mac 序列号 |
+| **网络与无线** | Wi-Fi（WCN7850）正常、开启 **`awdl0`**（AirDrop 接口）、蓝牙正常 |
+| **开机与重启** | 秒进桌面（解决 12 分钟黑屏卡顿）、1 秒自动引导、无刷屏日志、正常重启回双系统菜单 |
+| **电源管理** | 启用 `platform-sleep=1`，支持自动息屏（如 5 分钟）与休眠（如 30 分钟） |
+
+---
+
+## 核心踩坑与原理解析（为什么通用包在 16G+1T 双系统上会翻车？）
+
+如果你直接拿社区或公开仓库的默认镜像刷进 **16GB + 1TB 双系统** 机器，通常会遇到下面 **6 个典型坑**，本仓库已逐一给出根治方案：
+
+### 1. 双系统下 16GB 内存退化成 6.46GB
+- **原因**：`kShimC` 的 `memory_overlay.c` 在接管设备树时只复制了 `/memory/reg`，剥离了 `/memory/ddr_size`；而 `sheng-uefi` 启动时检查 `/memory/ddr_size` 失败便在 `fv_base + 0x2590`（`cbz x0, bailout`）直接回退，只认 ~6.46 GB。
+- **解法**：
+  1. XNU 补丁 [0001-xnu-16gb-bootstrap-capacity.patch](patches/UniXNU/0001-xnu-16gb-bootstrap-capacity.patch)：将 `BOOTSTRAP_TABLE_SIZE` 从 `ARM_PGBYTES * 22` 扩至 `ARM_PGBYTES * 48`；
+  2. UEFI 修补脚本 [patch_uefi_16gb.py](scripts/patch_uefi_16gb.py)：将 `sheng-uefi` 偏移 `0x2650` 处的 `0xb4ff6f40` 改为 `0x1400000f`（无条件跳过 `ddr_size` 检查），使 16GB 在 ABL 与 kShimC 下均稳定生效。
+
+### 2. 双系统盘下报错 `root manifest rejected` / `offline scratch Data mount failed: 2`
+- **原因**：
+  1. 源码默认只搜索名为 `userdata` 的 GPT 分区，而双系统机器的 macOS 分区叫 `macos`；
+  2. 自编内核内置的默认 `DATA_VOLUME_UUID` 与你平板上现有的 APFS Data 卷 UUID 不一致。
+- **解法**：
+  1. 应用 [0001-rootlayout-use-macos-partition.patch](patches/ShengUfs/0001-rootlayout-use-macos-partition.patch) 让 `ShengUfs` 挂载 `macos` 分区；
+  2. 使用 [patch_kernel_vroot_uuid.py](scripts/patch_kernel_vroot_uuid.py) 同步 `VROOTKEY` 与平板当前的 APFS Data Volume UUID。
+
+### 3. 开机黑屏卡死约 12 分钟才进桌面（但按音量键有小喇叭）
+- **原因**：新版内核中，无 Apple SEP 安全芯片模式依赖设备树 `/defaults/insecure_hpr = 1`（或启动参数 `acm_fastsim=1`）。若沿用旧设备树，`SecurityAgent` 在登录阶段会等待不存在的 SEP 芯片，连续超时 **3 次 × 4 分钟 = 12 分钟**（`ACM error -536870185`）后才放行。
+- **解法**：通过 [patch_adt.py](scripts/patch_adt.py) 向 ADT 写入 `/defaults/insecure_hpr=1`，并在 [configs/unixnu.toml](configs/unixnu.toml) 中保留 `acm_fastsim=1` 双保险，实现开机秒进桌面。
+
+### 4. 升级 `huanmeng` 内核后平板没声音，且 `coreaudiod` 占满 CPU
+- **原因**：`huanmeng` 升级了内核音频服务 ABI 与 HAL 插件协议，沿用旧版 `ShengAudio.driver` 会导致连接失败并让 `coreaudiod` 持续空转占用 ~95% CPU。
+- **解法**：使用 `UniXNU-sheng/scripts/build-sheng-audio-hal.py` 重新编译 `arm64e-apple-macos27.0` 版 `ShengAudio.driver`，用 [repack_gpuaddon_audio.py](scripts/repack_gpuaddon_audio.py) 打进 `gpuaddon`，并用 [patch_trustcache.py](scripts/patch_trustcache.py) 将新 CDHash 写入 `trustcache`，同时在 `unixnu.toml` 设置 `audio=4`。
+
+### 5. 在 macOS 里点「重新启动」总是直接掉进 Fastboot
+- **原因**：`uefi-watchdog=1` 开机时为了防止死机变砖，会提前向高通 PMIC 的 `SDAM48` 寄存器写入 `bootloader` 重启标志。正常重启时如果不清零该标志，主板就会直接进 Fastboot。
+- **解法**：应用 [0001-bootreset-clear-bootloader-on-clean-restart.patch](patches/UniXNU-sheng/0001-bootreset-clear-bootloader-on-clean-restart.patch)，在 `kPERestartCPU` / `kPEHaltCPU` 正常重启/关机时无锁清除该标志——**正常重启回双系统菜单，真正死机触发看门狗才进 Fastboot**。
+
+### 6. 编译 XNU 时 `__PRELINK_TEXT` 段溢出
+- **原因**：源码目录路径过长导致 `__FILE__` 字符串占用过多 `__cstring` 空间（超出 `0x1db750` 限制）。
+- **解法**：应用 [0002-xnu-fmacro-prefix-map.patch](patches/UniXNU/0002-xnu-fmacro-prefix-map.patch)，添加 `-fmacro-prefix-map=$ROOT/.cache/xnu-work=xnu`。
+
+---
+
+## 仓库目录结构
+
+```text
+mi6spro/
+├── README.md                                  # 本说明文档
+├── configs/
+│   └── unixnu.toml                            # 静默快启配置文件（timeout=1, 无刷屏, audio=4）
+├── docs/
+│   ├── BUILD_GUIDE.md                         # 从零编译与打包指南
+│   └── FLASH_AND_RECOVERY.md                  # 刷机测试、OTA 升级恢复与回退指南
+├── patches/
+│   ├── ShengUfs/
+│   │   └── 0001-rootlayout-use-macos-partition.patch
+│   ├── UniXNU/
+│   │   ├── 0001-xnu-16gb-bootstrap-capacity.patch
+│   │   └── 0002-xnu-fmacro-prefix-map.patch
+│   ├── UniXNU-sheng/
+│   │   └── 0001-bootreset-clear-bootloader-on-clean-restart.patch
+│   └── kShimC4sheng-3OS/
+│       └── 0001-make-boot-label-macos.patch
+└── scripts/
+    ├── patch_adt.py                           # 注入 insecure_hpr=1 与芯片名称
+    ├── patch_kernel_vroot_uuid.py             # 修补 VROOTKEY 与 APFS Data UUID
+    ├── patch_trustcache.py                    # 向 trustcache 写入新驱动 CDHash
+    ├── patch_uefi_16gb.py                     # 修复 kShimC 下 16GB 内存检测
+    └── repack_gpuaddon_audio.py               # 替换 NGPUADD2 中的 Metal/Audio 驱动
+```
+
+---
+
+## 已知硬件限制（上游现状）
+
+- **前后摄像头**：高通 SM8550 MIPI CSI/ISP 驱动尚未适配，目前内置摄像头不可用（可外接免驱 UVC USB-C 摄像头或使用手机虚拟摄像头）。
+- **陀螺仪自动旋转**：macOS 本身无平板自动旋屏框架且未桥接陀螺仪，建议固定横屏使用。
+- **架构提醒**：本机运行原生 **ARM64 (`arm64e`)** 版 macOS，安装软件请直接下载 **Apple Silicon / M 系列 / Universal** 版本。
+
+---
+
+## 致谢
+
+- [`UniXNU`](https://github.com/UniXNU) & [`zus12873/unixnu-huanmeng`](https://github.com/zus12873/unixnu-huanmeng)（原生 Metal、音频、无线及电源管理支持）
+- [`KuriyamaMirai08/kShimC4sheng-3OS`](https://github.com/KuriyamaMirai08/kShimC4sheng-3OS)（`sheng` 图形化多系统引导框架）

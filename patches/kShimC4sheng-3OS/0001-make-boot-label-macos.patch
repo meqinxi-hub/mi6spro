@@ -1,0 +1,22 @@
+diff --git a/packer/make_boot.py b/packer/make_boot.py
+index 2e0a4d3..97a836c 100755
+--- a/packer/make_boot.py
++++ b/packer/make_boot.py
+@@ -97,7 +97,7 @@ def write_config(path, args, staged):
+         "Align = 21",
+         "",
+         "[Image-01]",
+-        "Name = Linux",
++        "Name = macOS",
+         "Path = %s" % staged["linux"],
+         "Type = Linux",
+         "BaseImage = false",
+@@ -147,7 +147,7 @@ def verify(packed, stock, staged, args):
+         die("stock kernel header slots 0x20/0x28/0x30 are not zero; "
+             "extract the kernel from a factory boot image")
+ 
+-    exp = ["Android", "Linux"]
++    exp = ["Android", "macOS"]
+     if staged.get("dtb"):
+         exp.append("sheng-dtb")
+     if staged.get("initrd"):
