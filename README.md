@@ -65,6 +65,17 @@
 - **原因**：Apple Device Tree（ADT）中的所有属性均为原始字节流（`OSData`/`CFData`）。若向 ADT 根节点写入 `/SupportsSiriKey = <00000000>`，会覆盖 `HIDEventServiceProperties` 中原本的布尔值，导致 `com.apple.hiservices-xpcservice` 调用 `-[__NSCFData boolValue]` 连续崩溃并触发 launchd 320 秒限流（表现为整机假死）。
 - **解法**：[patch_adt.py](scripts/patch_adt.py) 会主动剥离 ADT 根节点的 `SupportsSiriKey`（仅注入 `insecure_hpr=1` 与芯片名称）；温控保持上游 R12 默认曲线（CPU `90°C/95°C/110°C`，GPU `85°C/90°C/110°C`）。
 
+### 10. 同时打开 3 个以上程序就卡死（`kern.maxvnodes` 撞墙）
+- **原因**：上游 `board.toml` 为小内存机型把 `kern.maxvnodes` 设为 `32768`；Chrome / 微信 / Electron 类应用同时运行时 `kern.num_vnodes` 很快顶满，内核每次打开文件都要阻塞回收 vnode。16GB 机型完全可以放宽。
+- **解法**：安装 [com.mi6spro.maxvnodes.plist](configs/com.mi6spro.maxvnodes.plist) 到 `/Library/LaunchDaemons/`（开机一次性执行 `sysctl -w kern.maxvnodes=98304`，不常驻）；实测开机后 `num_vnodes` 可达 8 万以上，不再卡死。
+
+### 11. 网易云音乐 3.1.15 / WorkBuddy 等 Chromium(CEF/V8) 应用启动即崩（`SIGTRAP`，`x1=0x4000`）
+- **原因**：新版 V8 `ThreadIsolation` 硬断言动态库基址 16 KiB 对齐；骁龙 8 Gen 2 MMU 只支持 4 KiB/64 KiB 粒度，无法切换为真 16 KiB 页。
+- **解法**：内核已自带 `macos-dyld-16k-image-alignment.patch`（拦截 dyld 的 `mach_vm_allocate` trap，把镜像基址按 16 KiB 对齐，不改 `getpagesize()`），只需在 [configs/unixnu.toml](configs/unixnu.toml) 的启动参数加入 `dyld-align16k=1`。实测网易云 3.1.15 可正常运行。仍有仅检查 `getpagesize()==16384` 的软件不受益。
+
+### 12. 把第三方 v9 包的用户态组件嫁接到你自己的稳定内核上
+- 直接刷别人打的整包会丢 `VROOTKEY`/Data UUID、覆盖 `unixnu.toml` 与 ADT，开机必挂。正确做法：保留自己的内核/ADT/toml，只用 [merge_gpuaddon_extras.py](scripts/merge_gpuaddon_extras.py) 合并对方 `gpuaddon` 里的新增组件（自动剔除旧 m2v ShaderCache plist）并取 `trustcache` 并集。
+
 ### 9. macOS 27.3 内核开发态跟踪 / UBSan 开销与离线着色器缓存预热
 - **原因**：默认 `DEVELOPMENT` 内核带有 `IOTRACKING` / `IOKITSTATS` / `LOCK_STATS` / `CONFIG_IOTRACE` 与完整 UBSan 开销；同时若未在编译 `NativeAdrenoMetal.bundle` 时提供 macOS 27.3 核心框架 `*.metallib`，`air_cache_entries` 为 0。
 - **解法**：
@@ -79,7 +90,8 @@
 mi6spro/
 ├── README.md                                  # 本说明文档
 ├── configs/
-│   └── unixnu.toml                            # 静默快启配置文件（timeout=1, 无刷屏, audio=4）
+│   ├── unixnu.toml                            # 静默快启配置文件（timeout=1, 无刷屏, audio=4, dyld-align16k=1, sshd）
+│   └── com.mi6spro.maxvnodes.plist            # 开机把 kern.maxvnodes 提到 98304
 ├── docs/
 │   ├── BUILD_GUIDE.md                         # 从零编译与打包指南
 │   └── FLASH_AND_RECOVERY.md                  # 刷机测试、OTA 升级恢复与回退指南
@@ -99,6 +111,7 @@ mi6spro/
     ├── patch_adt.py                           # 注入 insecure_hpr=1 与芯片名称
     ├── patch_kernel_vroot_uuid.py             # 修补 VROOTKEY 与 APFS Data UUID
     ├── patch_trustcache.py                    # 向 trustcache 写入新驱动 CDHash
+    ├── merge_gpuaddon_extras.py               # 裁剪 gpuaddon 旧条目 + 合并 trustcache
     ├── patch_uefi_16gb.py                     # 修复 kShimC 下 16GB 内存检测
     └── repack_gpuaddon_audio.py               # 替换 NGPUADD2 中的 Metal/Audio 驱动
 ```
