@@ -61,9 +61,9 @@
 - **原因**：`osfmk/arm/commpage/commpage.c` 仅在定义了 `__ARM_V8_CRYPTO_EXTENSIONS__` 时置位这 4 项加密特性，而 `BCM2837` 目标未定义该宏，导致 Chrome/Electron/OpenSSL/SSH 全部回退纯软件加解密并显著发热。
 - **解法**：应用 [0003-xnu-armv8-crypto-isar0.patch](patches/UniXNU/0003-xnu-armv8-crypto-isar0.patch)，在 `#else` 分支动态读取硬件寄存器 `ID_AA64ISAR0_EL1` 并同步设置 `commpage`（`kHasARMv8Crypto`）与 `sysctl`。
 
-### 8. 1.9 万次 `SupportsSiriKey` DT Miss 与温控策略说明
-- **原因**：ADT 根节点缺少 `SupportsSiriKey` 会触发大量 `dt_miss` 查询；温控方面遵循上游 R12 默认曲线（CPU `90°C/95°C/110°C`，GPU `85°C/90°C/110°C`）以保障满血性能。
-- **解法**：通过 [patch_adt.py](scripts/patch_adt.py) 注入 `/SupportsSiriKey = 0`，将 `SupportsSiriKey` miss 归零；温控保持上游 R12 默认值，不再提前软件降频。
+### 8. 温控策略与避坑：切勿向 ADT 注入 `SupportsSiriKey`
+- **原因**：Apple Device Tree（ADT）中的所有属性均为原始字节流（`OSData`/`CFData`）。若向 ADT 根节点写入 `/SupportsSiriKey = <00000000>`，会覆盖 `HIDEventServiceProperties` 中原本的布尔值，导致 `com.apple.hiservices-xpcservice` 调用 `-[__NSCFData boolValue]` 连续崩溃并触发 launchd 320 秒限流（表现为整机假死）。
+- **解法**：[patch_adt.py](scripts/patch_adt.py) 会主动剥离 ADT 根节点的 `SupportsSiriKey`（仅注入 `insecure_hpr=1` 与芯片名称）；温控保持上游 R12 默认曲线（CPU `90°C/95°C/110°C`，GPU `85°C/90°C/110°C`）。
 
 ### 9. macOS 27.3 内核开发态跟踪 / UBSan 开销与离线着色器缓存预热
 - **原因**：默认 `DEVELOPMENT` 内核带有 `IOTRACKING` / `IOKITSTATS` / `LOCK_STATS` / `CONFIG_IOTRACE` 与完整 UBSan 开销；同时若未在编译 `NativeAdrenoMetal.bundle` 时提供 macOS 27.3 核心框架 `*.metallib`，`air_cache_entries` 为 0。

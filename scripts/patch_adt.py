@@ -2,10 +2,13 @@
 """Patch Apple Device Tree (kernel.macho.adt) for Xiaomi Pad 6S Pro (sheng).
 
 Injects:
-  - /SupportsSiriKey = 0 (eliminates 19k+ kern.unixnu_dt_miss lookups on IOPlatformExpertDevice)
   - /defaults/insecure_hpr = 1 (eliminates 12-min ACM SEP timeout on login)
   - /defaults/fp-identity-scrambler-version = 2
   - /product/product-soc-name = <soc_name> (e.g. "Qualcomm Snapdragon 8 Gen 2")
+
+Note: Do NOT inject /SupportsSiriKey into ADT. DeviceTree properties are raw
+OSData/CFData blobs, which override HIDEventServiceProperties' CFBooleanFalse
+and crash com.apple.hiservices-xpcservice with -[__NSCFData boolValue].
 """
 import argparse
 import pathlib
@@ -68,8 +71,6 @@ def main():
     ap.add_argument("output", type=pathlib.Path, help="Output patched ADT")
     ap.add_argument("--soc-name", default="Qualcomm Snapdragon 8 Gen 2",
                     help="Chip name shown in About This Mac")
-    ap.add_argument("--supports-siri-key", type=int, default=0, choices=(0, 1),
-                    help="Value for root SupportsSiriKey property (default: 0)")
     args = ap.parse_args()
 
     raw = args.input.read_bytes()
@@ -77,7 +78,8 @@ def main():
     if end != len(raw):
         raise SystemExit(f"ADT parse mismatch: {end} != {len(raw)}")
 
-    set_prop(root, "SupportsSiriKey", struct.pack("<I", args.supports_siri_key))
+    # Strip SupportsSiriKey if present so HID services keep their CFBoolean value
+    root["props"] = [(k, v) for k, v in root["props"] if k != "SupportsSiriKey"]
 
     found_defaults = found_product = False
     for ch in root["children"]:
