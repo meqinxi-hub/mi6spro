@@ -1,0 +1,402 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index 0bfe83e..7ad9924 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -60,6 +60,10 @@ extern "C" void native_legacy_retirement_observed(IOService *);
+ extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+ // Optional board GPU DCVS demand hint when a direct-scanout swap enters a producer fence wait.
+ extern "C" void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
++// Optional board hardware DPU VBlank IRQ hooks.
++extern "C" int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));
++extern "C" void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
++extern "C" uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
+ // The compositor's swapped surfaces, for a display that fetches them itself: [0] distinct surfaces seen, [1] swaps checked; for the first four, at
+ // [2 + 3 * k]: allocation bytes, physical segments, largest segment (KiB). The pages are wired for the count and released.
+ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
+@@ -316,6 +320,8 @@ extern "C" bool native_adreno_ring_done_lockfree(uint32_t ring_done[2],uint32_t
+ // Panel power/blank state exported for TouchProbe: 0 = panel on, 1 = panel off or blanked.
+ extern "C" {volatile uint32_t native_legacy_panel_off=0;}
+ static bool gPanelBlanked=false;
++extern "C" void sheng_display_standby_notify(bool off) __attribute__((weak_import));
++extern "C" void sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+ // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
+ // swaps validated and not retired << 40 | GPU fences outstanding << 24 | the request's tag (24 bits)}. Events: 1 swap validated, 2 fence wait
+ // begun, 3 fence passed, 4 flipped to a slot, 5 latched, 6 retired, 7 offered to the GPU copy, 8 blank frame. native_legacy_snap is the 64
+@@ -696,6 +702,37 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     IOTimerEventSource *fenceTimer=nullptr;
+     IOInterruptEventSource *fenceWakeSource=nullptr;
+     bool directOn=false,directBoot=true;
++    IOInterruptEventSource *vblankWakeSource; // no initializer: zero-allocated by IOKit
++    bool gopHwVblank;                         // no initializer: zero-allocated by IOKit
++    static void hwVblankCallback(void *ctx) {
++        auto *d=static_cast<NativeLegacyDisplay *>(ctx);
++        if(d && d->vblankWakeSource)d->vblankWakeSource->interruptOccurred(nullptr,nullptr,0);
++    }
++    static void hwVblankFired(OSObject *owner,IOInterruptEventSource *,int) {
++        static_cast<NativeLegacyDisplay *>(owner)->hwVblankTick();
++    }
++    void hwVblankTick() {
++        const uint64_t hwTs=(&sheng_dpu_vblank_last_abs)?sheng_dpu_vblank_last_abs():0;
++        const uint64_t now=hwTs?hwTs:mach_absolute_time();
++        if(gopVsyncPll)vsyncPllAnchor=now;
++        if(latchRequest){if(latchTimer)latchTimer->cancelTimeout();latchTick();}
++        if(vsyncArmed && vsyncWanted() && vsyncTimer) {
++            native_legacy_vsync_notify(this,now,mach_continuous_time(),vsyncInterval);
++            native_legacy_vsync_observed(1,vsyncHz);
++            vsyncNext=now+vsyncInterval;
++            // Keep software timer strictly as a 25 ms watchdog fallback while HW VBlank drives vsync.
++            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
++            vsyncTimer->wakeAtTime(now+wd);
++            if(timedKickDeferred){timedKickDeferred=false;kickSwapQueue();}
++        } else if(vsyncArmed && !vsyncWanted()) {
++            vsyncArmed=false;
++            if(vsyncTimer)vsyncTimer->cancelTimeout();
++            native_legacy_vsync_observed(2,vsyncHz);
++        }
++        if(!vsyncWanted() && !latchRequest && &sheng_dpu_vblank_arm) {
++            sheng_dpu_vblank_arm(false);
++        }
++    }
+     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
+     static void fenceWakeCallback(void *ctx) {
+         auto *d=static_cast<NativeLegacyDisplay *>(ctx);
+@@ -823,14 +860,15 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             const auto rel=d->snapshotPin.end();
+             if(rel.retireRequest) {
+                 const auto *req=static_cast<const OriginalLegacySwapRequest *>(rel.retireRequest);
+-                if(d->retireSwap(req,true,rel.retireTime)) {
+-                    if(d->stagedRequest) {
+-                        if(d->stagedReady)d->flipStagedNow();
+-                    } else {
+-                        d->transferred=false;
+-                        d->timedKickDeferred=false;
+-                        d->kickSwapQueue();
+-                    }
++                const bool retired=d->retireSwap(req,true,rel.retireTime);
++                if(!retired)d->removeValidated(req);
++                if(d->stagedRequest) {
++                    if(d->stagedReady)d->flipStagedNow();
++                } else {
++                    d->transferred=false;
++                    d->timedKickDeferred=false;
++                    const auto *head=d->pendingSwapRequest();
++                    if(retired || (head && head!=req))d->kickSwapQueue();
+                 }
+             } else if(rel.rekick && !d->transferred) {
+                 d->kickSwapQueue();
+@@ -847,6 +885,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         __asm__ volatile("dsb sy" ::: "memory");
+         mdp[kCtlFlush/4]=0x3;
+         __asm__ volatile("dsb sy" ::: "memory");
++        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(true);
+     }
+     // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
+     int directSlot(OSObject *surface,IOMemoryDescriptor *memory) {
+@@ -1292,7 +1331,18 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             const void *wouldReturn=seq?scanReturn.peekRetired(seq):nullptr;
+             if(snapshotPin.deferRetireIfNeeded(request,confirmedTime,prevShown,shownSlot,wouldReturn))return;
+         }
+-        if(!retireSwap(request,true,confirmedTime))return;
++        if(!retireSwap(request,true,confirmedTime)) {
++            removeValidated(request);
++            if(stagedRequest) {
++                if(stagedReady)flipStagedNow();
++                return;
++            }
++            transferred=false;
++            timedKickDeferred=false;
++            const OriginalLegacySwapRequest *head=pendingSwapRequest();
++            if(head && head!=request)kickSwapQueue();
++            return;
++        }
+         if(stagedRequest) {
+             if(stagedReady) {
+                 flipStagedNow();
+@@ -1323,7 +1373,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     void armVsync() {
+         if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;
+         vsyncArmed=true;vsyncNext=mach_absolute_time()+vsyncInterval;
+-        vsyncTimer->wakeAtTime(vsyncNext);native_legacy_vsync_observed(0,vsyncHz);
++        if(gopHwVblank && &sheng_dpu_vblank_arm) {
++            sheng_dpu_vblank_arm(true);
++            uint64_t wd=0;nanoseconds_to_absolutetime(25000000ull,&wd);
++            vsyncTimer->wakeAtTime(mach_absolute_time()+wd);
++        } else {
++            vsyncTimer->wakeAtTime(vsyncNext);
++        }
++        native_legacy_vsync_observed(0,vsyncHz);
+     }
+     static void vsyncFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->vsyncTick();}
+     void vsyncTick() {
+@@ -1370,12 +1427,28 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
+         if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
+         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
++        unsigned hwVb=1;PE_parse_boot_argn("gop-hw-vblank",&hwVb,sizeof(hwVb));
++        if(hwVb && &sheng_dpu_vblank_register) {
++            vblankWakeSource=IOInterruptEventSource::interruptEventSource(this,&NativeLegacyDisplay::hwVblankFired);
++            if(vblankWakeSource && loop->addEventSource(vblankWakeSource)==kIOReturnSuccess) {
++                vblankWakeSource->enable();
++                if(sheng_dpu_vblank_register(&NativeLegacyDisplay::hwVblankCallback,this)==0) {
++                    gopHwVblank=true;
++                } else {
++                    loop->removeEventSource(vblankWakeSource);
++                    OSSafeReleaseNULL(vblankWakeSource);
++                }
++            } else {
++                OSSafeReleaseNULL(vblankWakeSource);
++            }
++        }
+         // A client may already have registered: arm under the gate, like the registration does.
+         loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
+             static_cast<NativeLegacyDisplay *>(owner)->armVsync();return kIOReturnSuccess;
+         },this);
+     }
+     void stopVsync() {
++        if(gopHwVblank && &sheng_dpu_vblank_arm)sheng_dpu_vblank_arm(false);
+         if(latchTimer)latchTimer->cancelTimeout();
+         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
+         if(!vsyncTimer)return;
+@@ -1508,8 +1581,8 @@ public:
+         native_legacy_pm_observed(3,kIOReturnSuccess,ordinal);
+         IOReturn status=IOMobileFramebufferLegacy::setPowerState(ordinal,device);
+         if(status==kIOReturnSuccess) {
+-            if(ordinal==0)__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);
+-            else if(ordinal==1 && !gPanelBlanked)__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);
++            if(ordinal==0){__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(true);}
++            else if(ordinal==1 && !gPanelBlanked){__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(&sheng_display_standby_notify)sheng_display_standby_notify(false);}
+         }
+         native_legacy_pm_observed(4,status,ordinal);return status;
+     }
+@@ -1606,6 +1679,7 @@ public:
+             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
+             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
+             finishTransfer(request,false,mach_absolute_time());
++            if(&sheng_display_standby_notify)sheng_display_standby_notify(true);
+             return;
+         }
+         if(!surface->metaCast("IOSurface"))return;
+@@ -1677,6 +1751,7 @@ public:
+                 }
+                 noteScanTaken(request,directSlots[slot].memory);
+                 native_legacy_swap_stage(1);
++                if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+                 flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
+                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                 if(phase1) {
+@@ -1697,6 +1772,7 @@ public:
+             if(!gpuWrote(request,nullptr,&pendingE1)) {transferred=true;return;}
+         }
+         if(snapshotPin.deferFallbackKickIfActive())return;
++        if(&sheng_display_standby_wait_awake)sheng_display_standby_wait_awake();
+         directToBoot();
+         noteScanTaken(request,&scanBlank);
+         stat(7);note(7,-1,request);
+@@ -1818,11 +1894,15 @@ public:
+     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
+     uint64_t pendingSwapTime;    // no initializer: IOKit objects are zero-allocated
+     uint64_t pendingSwapAbsTime; // mach_absolute_time for relbufinfo_notify_dispatch
+-    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
++    bool retirementEnabled(bool force) const {
++        if(force)return true;
+         unsigned retire=0,cpuPresent=0;
+         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
+         PE_parse_boot_argn("offline-legacy-cpu-present",&cpuPresent,sizeof(cpuPresent));
+-        if(!(retire==1 || cpuPresent==1 || force))return false;
++        return retire==1 || cpuPresent==1;
++    }
++    bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
++        if(!retirementEnabled(force))return false;
+         if(!activateOnlyPendingSwap(request))return false;
+         scanReturnRetired(request);
+         stat(11);note(6,-1,request);
+@@ -1853,7 +1933,15 @@ public:
+     void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,uint64_t confirmedTime=0) {
+         // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake
+         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
+-        if(!retireSwap(request,force,confirmedTime))return;
++        if(!retireSwap(request,force,confirmedTime)) {
++            if(!retirementEnabled(force))return;
++            removeValidated(request);
++            transferred=false;
++            timedKickDeferred=false;
++            const OriginalLegacySwapRequest *head=pendingSwapRequest();
++            if(head && head!=request)kickSwapQueue();
++            return;
++        }
+         // The unchanged family has retired this generation and released its current reference. Permit the next independently validated
+         // single pending frame. Keep the latch set while completion can reenter this method, and whenever retirement remains disabled.
+         transferred=false;
+@@ -2089,7 +2177,7 @@ public:
+             handOffConsole();
+ #endif
+             if(reason==5){gPanelBlanked=true;__atomic_store_n(&native_legacy_panel_off,1u,__ATOMIC_RELEASE);}
+-            else if(reason==0){gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);}
++            else if(reason==0){const bool wasBlanked=gPanelBlanked;gPanelBlanked=false;__atomic_store_n(&native_legacy_panel_off,0u,__ATOMIC_RELEASE);if(wasBlanked && &sheng_display_standby_notify)sheng_display_standby_notify(false);}
+             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+         else removeValidated(request);
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;
+diff --git a/Test/check-scaled-swap.py b/Test/check-scaled-swap.py
+index 605ba10..a2c0020 100644
+--- a/Test/check-scaled-swap.py
++++ b/Test/check-scaled-swap.py
+@@ -34,6 +34,8 @@ def extract_method(start_marker, end_marker):
+ validate_method = extract_method('    bool validateSwap(', '    // The original slot-188 caller')
+ stage_method = extract_method('    void tryStageNext() {', '    void armLatchTimer(')
+ kick_method = extract_method('    void kickOnce() {', '    // The GPU client reported')
++retire_en_method = extract_method('    bool retirementEnabled(', '    bool retireSwap(')
++finish_method = extract_method('    void finishTransfer(', '#if defined(NATIVE_LEGACY_CANCEL_SWAPS)')
+ 
+ # Strip arm64-only inline asm (cntpct_el0 / dsb sy) for portable host execution.
+ kick_host = (
+@@ -152,6 +154,8 @@ static uint32_t native_legacy_panel_off;
+ static uint64_t native_legacy_center_half[2];
+ static uint64_t native_legacy_early_retires;
+ static bool gPanelBlanked = false;
++static void sheng_display_standby_notify(bool) {}
++static void sheng_display_standby_wait_awake(void) {}
+ static void countFormat(unsigned idx) { ++native_legacy_formats[idx]; }
+ 
+ static struct Counters {
+@@ -163,6 +167,9 @@ static struct Counters {
+     unsigned directSlotCalls = 0;
+     unsigned directToBootCalls = 0;
+     unsigned finishCalls = 0;
++    unsigned kickCalls = 0;
++    bool retireOk = true;
++    unsigned cpuPresentArg = 1;
+     unsigned transferCalls = 0;
+     IOReturn lastTransferStatus = -1;
+     uint64_t lastTransferBytes = 0;
+@@ -178,6 +185,7 @@ static bool PE_parse_boot_argn(const char *arg, void *out, int len) {
+     if (std::strcmp(arg, "offline-legacy-validate") == 0 ||
+         std::strcmp(arg, "offline-legacy-transfer") == 0 ||
+         std::strcmp(arg, "early-retire") == 0) v = 1;
++    else if (std::strcmp(arg, "offline-legacy-cpu-present") == 0) v = gC.cpuPresentArg;
+     else if (std::strcmp(arg, "fb-diff") == 0) v = 0;
+     std::memcpy(out, &v, 4);
+     return true;
+@@ -217,6 +225,7 @@ struct Display {
+     IOMemoryMap *bootMapping = nullptr;
+     void *shadow = nullptr; uint64_t shadowBytes = 0; bool shadowValid = false;
+     bool primary = true, logicalPM = true, transferred = false, gpuBypass = false, gpuRetired = false;
++    bool timedKickDeferred = false;
+     bool directOn = true, directBoot = false, gopDirectPipeline = true, phase1 = false;
+     int shownSlot = 0, pendingSlot = -1, stagedSlot = -1;
+     uint32_t stagedStride = 0;
+@@ -274,12 +283,14 @@ struct Display {
+     void armLatchTimer(bool) {}
+     void advanceStagedFence() {}
+     void directToBoot() { ++gC.directToBootCalls; directBoot = true; shownSlot = -1; }
+-    bool retireSwap(const OriginalLegacySwapRequest *, bool, uint64_t) { ++retireCalls; return true; }
+-    void finishTransfer(const OriginalLegacySwapRequest *r, bool, uint64_t) {
++    bool retireSwap(const OriginalLegacySwapRequest *r, bool force, uint64_t) {
++        ++retireCalls;
++        if (!retirementEnabled(force) || !gC.retireOk) return false;
+         ++gC.finishCalls;
+         removeValidated(r);
+-        transferred = false;
++        return true;
+     }
++    void kickSwapQueue() { ++gC.kickCalls; }
+ #include "methods.inc"
+ };
+ 
+@@ -491,14 +502,55 @@ int main() {
+         assert(d.validateSwap(&blankReq) && gC.lastAccepted && gC.lastReason == 5);
+     }
+ 
+-    std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce scaled & letterboxed swap verification");
++    /* === 5. finishTransfer never wedges transferred=true when retirement is enabled and retireSwap fails === */
++    {
++        const uint32_t z[4] = {0, 0, 0, 0};
++        auto r1 = makeReq(nullptr, dispW, dispH, z, z, 0x8000000fU, 0x8000000fU, 0xff000000U);
++        auto r2 = makeReq(nullptr, dispW, dispH, z, z, 0x8000000fU, 0x8000000fU, 0xff000000U);
++
++        /* Retirement enabled, queue head already moved to r2 -> clears transferred and kicks r2. */
++        gC = {};
++        gC.cpuPresentArg = 1;
++        gC.retireOk = false;
++        d.addValidated(&r1);
++        d.transferred = true;
++        d.timedKickDeferred = true;
++        d.pendingReq = &r2;
++        d.finishTransfer(&r1, false, 100);
++        assert(!d.transferred && !d.timedKickDeferred && !d.isValidated(&r1) && gC.kickCalls == 1);
++
++        /* Retirement enabled, queue head still r1 -> clears transferred without self-recursing kickSwapQueue. */
++        gC = {};
++        gC.cpuPresentArg = 1;
++        gC.retireOk = false;
++        d.addValidated(&r1);
++        d.transferred = true;
++        d.pendingReq = &r1;
++        d.finishTransfer(&r1, false, 100);
++        assert(!d.transferred && !d.isValidated(&r1) && gC.kickCalls == 0);
++
++        /* Retirement explicitly disabled by boot-args (cpuPresentArg=0, force=false) -> preserves bring-up latch. */
++        gC = {};
++        gC.cpuPresentArg = 0;
++        gC.retireOk = false;
++        d.addValidated(&r1);
++        d.transferred = true;
++        d.pendingReq = &r2;
++        d.finishTransfer(&r1, false, 100);
++        assert(d.transferred && gC.kickCalls == 0);
++        d.transferred = false;
++        d.removeValidated(&r1);
++        d.pendingReq = nullptr;
++    }
++
++    std::puts("PASS: NativeLegacyDisplay validateSwap/tryStageNext/kickOnce/finishTransfer verification");
+     return 0;
+ }
+ '''
+ 
+ with tempfile.TemporaryDirectory(prefix='gop-scaled-swap-') as directory:
+     root = Path(directory)
+-    (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, validate_method]))
++    (root / 'methods.inc').write_text('\n'.join([stage_method, kick_host, retire_en_method, finish_method, validate_method]))
+     (root / 'test.cpp').write_text(harness)
+     subprocess.run([os.environ.get('CXX', 'c++'), '-std=c++17', '-O2', '-Wall', '-Wextra', '-Werror',
+                     '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+diff --git a/Test/test_direct_pipeline_fsm.cpp b/Test/test_direct_pipeline_fsm.cpp
+index 86c0326..d2bc6a0 100644
+--- a/Test/test_direct_pipeline_fsm.cpp
++++ b/Test/test_direct_pipeline_fsm.cpp
+@@ -420,7 +420,7 @@ struct PipelineDisplay {
+             const bool useSurf = gopSurfaceFence && e1HaveSurf && !(e1Flags & ((1u << 0) | (1u << 4)));
+             fenceWatchArmed = true;
+             gpu->armWatch(e1SurfTarget[0], e1SurfTarget[1], fenceTarget, useSurf);
+-            fenceTimer.setTimeoutUS(12000);
++            fenceTimer.setTimeoutUS(8000);
+         } else {
+             fenceTimer.setTimeoutUS(200);
+         }
+@@ -687,7 +687,7 @@ void testFiveStatePipelineAndZeroUsHandoff()
+     d.enqueueAndValidate(&r2);
+     d.kickOnce();
+     assert(d.transferred && d.latchRequest == nullptr && d.fenceFor == &r2 && d.fenceWatchArmed);
+-    assert(d.fenceTimer.timeoutUs == 12000);
++    assert(d.fenceTimer.timeoutUs == 8000);
+     d.nowAbs += 1500000;  // 1.5 ms GPU render
+     gpu.nextInfo.ring_done[0] = 11;
+     gpu.nextInfo.global_retired = 11;
+@@ -904,7 +904,7 @@ void testCancelTimeoutStopAndKillSwitches()
+         assert(gpu.unregisterCalls == 1 && !d.fenceWakeSourceAlive && d.directBoot && d.shownSlot == -1);
+     }
+ 
+-    // 2. Timer fallback (12000 us safety net) when IRQ misses, plus gop-fence-irq=0 and gop-direct-pipeline=0 kill-switches.
++    // 2. Timer fallback (8000 us safety net) when IRQ misses, plus gop-fence-irq=0 and gop-direct-pipeline=0 kill-switches.
+     {
+         FakeGpu gpu;
+         PipelineDisplay d;
+@@ -915,7 +915,7 @@ void testCancelTimeoutStopAndKillSwitches()
+         gpu.nextInfo = {5, 4, {4, 0}, {5, 0}, 0, 2};
+         FakeSwapRequest r1{&s[0], 0, nullptr, 1};
+         d.enqueueAndValidate(&r1); d.kickOnce();
+-        assert(d.fenceWatchArmed && d.fenceTimer.timeoutUs == 12000);
++        assert(d.fenceWatchArmed && d.fenceTimer.timeoutUs == 8000);
+         // Simulate missed IRQ: GPU finished, safety timer fires!
+         gpu.nextInfo.ring_done[0] = 5; gpu.nextInfo.global_retired = 5;
+         d.fenceTick(false);

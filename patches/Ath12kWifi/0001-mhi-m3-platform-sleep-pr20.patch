@@ -1,0 +1,107 @@
+diff --git a/include/nw_abi.h b/include/nw_abi.h
+index ae0a8c1..92b25ae 100644
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -93,6 +93,15 @@ int nw_wifi_connect(const uint8_t *ssid, size_t len, const uint8_t *bssid, const
+ void nw_wifi_disconnect(void);
+ int nw_wifi_teardown_pending(void);                 /* nonzero while a queued disconnect or radio power change has not drained */
+ void nw_wifi_power(int enabled);                  /* queue radio on/off on the wireless worker */
++/* MHI M3 across a platform sleep, with the radio already off: enter tells the firmware the host suspends (WMI WoW enable until HTC
++ * suspend completes) and moves MHI to M3; leave moves it back to M0 and sends the WoW wakeup indication. Queued, run by the wireless
++ * worker at its next step (the waits pump its work). nw_wifi_m3_state: NW_M3_AWAKE, NW_M3_SUSPENDED, NW_M3_BUSY while a request waits
++ * or runs, or a negative errno from the last attempt (the link is then awake). */
++#define NW_M3_AWAKE 0
++#define NW_M3_SUSPENDED 1
++#define NW_M3_BUSY 2
++int nw_wifi_m3_request(int enter);
++int nw_wifi_m3_state(void);
+ int nw_wifi_tx(const uint8_t *eth, size_t len);                          /* 0 queued */
+ /* A successful queue takes ownership; release runs once on the wireless worker.
+  * A rejected queue leaves ownership with the caller. No payload copy here. */
+diff --git a/src/nw_wifi.c b/src/nw_wifi.c
+index a1758ae..10ba493 100644
+--- a/src/nw_wifi.c
++++ b/src/nw_wifi.c
+@@ -13,6 +13,8 @@
+ #include "nw_events.h"
+ #include "nw_control_endpoint.h"
+ #include "pci.h"
++#include "hif.h"
++#include "wmi.h"
+ #include "dp_cmn.h"
+ #include <linux/mhi.h>
+ 
+@@ -404,9 +406,73 @@ static void receive_report(void) {
+   log_counters("wifi: rx", text); if (rings) log_counters("wifi: rx rings", rings);
+   if (nw_board && nw_board->diagnostics && moved >= 20000 && now >= next_firmware) { next_firmware = now + 120000; nw_wifi_htt_stats(2); }
+ }
++/* MHI M3 across platform sleep (nw_abi.h nw_wifi_m3_request). The handshakes are ath12k wow.c's ath12k_wow_enable and
++ * ath12k_wow_wakeup (wow.c itself is not built: no WoW patterns are armed, the firmware is only told that the host suspends); the
++ * order around them is wow.c's ath12k_wow_op_suspend/resume: interrupts off, ath12k_hif_suspend (M3); ath12k_hif_resume (M0),
++ * interrupts on, wakeup indication. */
++static int m3_request;   /* 1 enter, 2 leave, 0 none */
++static int m3_state;     /* NW_M3_* or a negative errno */
++int nw_wifi_m3_request(int enter) {
++  __atomic_store_n(&m3_state, NW_M3_BUSY, __ATOMIC_RELEASE);
++  __atomic_store_n(&m3_request, enter ? 1 : 2, __ATOMIC_RELEASE);
++  return 0;
++}
++int nw_wifi_m3_state(void) { return __atomic_load_n(&m3_state, __ATOMIC_ACQUIRE); }
++static int m3_wow_enable(struct ath12k *ar) {
++  struct ath12k_base *ab = ar->ab;
++  clear_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags);
++  /* the firmware may be busy and answer NACK_SUSPEND: up to 10 tries, 200 ms apart */
++  for (int i = 0; i < 10; i++) {
++    reinit_completion(&ab->htc_suspend);
++    int r = ath12k_wmi_wow_enable(ar);
++    if (r) return r;
++    if (!wait_for_completion_timeout(&ab->htc_suspend, 3 * HZ)) return -ETIMEDOUT;
++    if (test_bit(ATH12K_FLAG_HTC_SUSPEND_COMPLETE, &ab->dev_flags)) return 0;
++    lx_delay_ms(200);
++  }
++  return -ETIMEDOUT;
++}
++static int m3_wow_wakeup(struct ath12k *ar) {
++  reinit_completion(&ar->ab->wow.wakeup_completed);
++  int r = ath12k_wmi_wow_host_wakeup_ind(ar);
++  if (r) return r;
++  return wait_for_completion_timeout(&ar->ab->wow.wakeup_completed, 3 * HZ) ? 0 : -ETIMEDOUT;
++}
++static void m3_leave(struct ath12k *ar) {
++  ath12k_hif_resume(ar->ab);
++  ath12k_hif_ce_irq_enable(ar->ab);
++  ath12k_hif_irq_enable(ar->ab);
++}
++static int m3_run(int enter) {
++  struct ath12k *ar = g_hw ? ath12k_ah_to_ar(g_hw->priv, 0) : NULL;
++  if (!ar) return -ENODEV;
++  struct mhi_controller *mhi = ath12k_pci_priv(ar->ab)->mhi_ctrl;
++  if (!enter) {
++    if (mhi->dev_state != MHI_STATE_M3) return NW_M3_AWAKE;
++    m3_leave(ar);
++    int r = m3_wow_wakeup(ar);
++    lx_log(6, "wifi: MHI M3 left, state %d, wakeup %d", mhi->dev_state, r);
++    return r ? r : NW_M3_AWAKE;
++  }
++  int r = m3_wow_enable(ar);
++  if (r) { lx_log(4, "wifi: firmware refused the host suspend: %d", r); return r; }
++  ath12k_hif_irq_disable(ar->ab);
++  ath12k_hif_ce_irq_disable(ar->ab);
++  ath12k_hif_suspend(ar->ab);
++  if (mhi->dev_state != MHI_STATE_M3) {
++    lx_log(4, "wifi: MHI stayed in state %d, not M3", mhi->dev_state);
++    m3_leave(ar); (void)m3_wow_wakeup(ar);
++    return -EIO;
++  }
++  lx_log(6, "wifi: MHI in M3");
++  return NW_M3_SUSPENDED;
++}
++
+ /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
+  * lx_pump's own result is no guide, every handler is offered a look on each call. */
+ int nw_wifi_step(void) {
++  const int m3 = __atomic_exchange_n(&m3_request, 0, __ATOMIC_ACQ_REL);
++  if (m3) __atomic_store_n(&m3_state, m3_run(m3 == 1), __ATOMIC_RELEASE);
+   static unsigned last_frames; nw_wifi_control_poll(); lx_pump(); nw_mainline_run(); wmi_stuck();
+   static u64 next_signal;
+   if (g_hw && lx_now_ms() >= next_signal) {

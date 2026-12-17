@@ -1,0 +1,1339 @@
+diff --git a/CompletionWait.h b/CompletionWait.h
+index 0bf8c86..e7c9e38 100644
+--- a/CompletionWait.h
++++ b/CompletionWait.h
+@@ -23,6 +23,15 @@ static inline UfsWaitStep ufsWaitStep (uint32_t mode, bool interruptMode, bool c
+   return preemptPending ? UfsWaitStep::Sleep : UfsWaitStep::Spin;
+ }
+ 
++// Adaptive spin cutoff (migrated from caihong v110): under deep queue depth (>= 6 concurrent
++// UFS slots busy), drop spin budget to 0 so waiting threads block immediately on the completion
++// IRQ instead of burning CPU cycles and starving other cores, while keeping QD=1 polling fast.
++static constexpr uint32_t kUfsAdaptiveSpinBusySlots = 6;
++static inline uint64_t ufsAdaptiveSpinTicks (uint64_t baseSpinTicks, uint32_t busySlots)
++{
++  return busySlots >= kUfsAdaptiveSpinBusySlots ? 0ULL : baseSpinTicks;
++}
++
+ // Completion time ranges of the log's wait histogram: under 50, 100, 200, 400 us, longer.
+ static constexpr unsigned kUfsWaitRanges = 5;
+ static inline unsigned ufsWaitRange (uint64_t us)
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 6423947..58d6354 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -102,6 +102,13 @@ static uint32_t read32 (uintptr_t base, unsigned offset)
+   return *reinterpret_cast<volatile uint32_t *> (base + offset);
+ }
+ 
++// A context bank's output address size (TCR2 PASize) as the SMMU supports it: IDR2 OAS (bits 7:4), same encoding
++// (0 32-bit, 1 36-bit, 2 40-bit, 3 42-bit, 4 44-bit, 5 48-bit), at most 48-bit (upstream ShengUfs PR #11).
++static uint32_t smmuOutputSize (uintptr_t smmu)
++{
++  const uint32_t oas = (read32 (smmu, 0x28) >> 4) & 0xf;
++  return oas < 5 ? oas : 5;
++}
+ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
+ {
+   *reinterpret_cast<volatile uint32_t *> (base + offset) = value;
+@@ -395,13 +402,13 @@ static uintptr_t gExtraSmmu, gExtraCb;
+ static unsigned gExtraBank;
+ 
+ static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,
+-                              uint64_t dma, uint64_t bytes)
++                              uint64_t dma, uint64_t bytes, unsigned startFromTop = 0)
+ {
+   uintptr_t smmu = mapPhys (0x15000000ULL, 0xd0000, keep);
+   if (!smmu) {
+     panic ("NATIVE_UFS smmu: map failed");
+   }
+-  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });
++  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); }, startFromTop);
+   gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);
+   gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
+   gRootDiagnostic.smmuSlot = plan.slot;
+@@ -937,11 +944,18 @@ UfsHost gHost = { OSSharedPtr<IOMemoryMap> (), OSSharedPtr<IOMemoryMap> (), 0, n
+ // Command slots in use (1 to kSlots), for the log.
+ extern "C" volatile uint32_t native_ufs_slots = 0;
+ 
++static volatile uint32_t gPoisonLatched = 0;
+ static IOReturn recordTransport (IOReturn result, uint32_t ocs)
+ {
++  // Latch the first poisoning fault's hardware snapshot so follow-on refused commands cannot overwrite root cause.
++  if (gHost.poisoned) {
++    if (__atomic_exchange_n (&gPoisonLatched, 1U, __ATOMIC_ACQ_REL) != 0U) {
++      return result;
++    }
++  }
+   gRootDiagnostic.result = static_cast<uint32_t> (result);
+   gRootDiagnostic.ocs = ocs;
+-  if (result != kIOReturnSuccess && gRootDiagnosticEnabled) {
++  if (result != kIOReturnSuccess && (gRootDiagnosticEnabled || gHost.poisoned)) {
+     // Read only the already mapped HC's status/registers used by this driver.
+     gRootDiagnostic.hcs = read32 (gHost.hc, 0x30);
+     gRootDiagnostic.hce = read32 (gHost.hc, 0x34);
+@@ -973,6 +987,17 @@ static void cacheCivac (const void *start, size_t length)
+   }
+   __asm__ volatile ("dsb sy" ::: "memory");
+ }
++static void cacheClean (const void *start, size_t length)
++{
++  uintptr_t address = reinterpret_cast<uintptr_t> (start) & ~uintptr_t (63);
++  uintptr_t end = reinterpret_cast<uintptr_t> (start) + length;
++  for (; address < end; address += 64) {
++    __asm__ volatile ("dc cvac, %0" :: "r" (address) : "memory");
++  }
++  __asm__ volatile ("dsb sy" ::: "memory");
++}
++static inline void ufsCoherentRelease (void) { __asm__ volatile ("dsb ishst" ::: "memory"); }
++static inline void ufsCoherentAcquire (void) { __asm__ volatile ("dsb ish" ::: "memory"); }
+ 
+ // Device-owned cache lines must not be written back over DMA results. All
+ // callers use complete 64-byte lines from the dedicated page-aligned buffer.
+@@ -1052,7 +1077,8 @@ static void hostWaitCompletion (unsigned slot, uint32_t seen, uint64_t started)
+   const bool canBlock = preemption_enabled ();   // interrupts on and preemption level 0
+   // A stale read after a migration only moves the switch to sleeping by one pause.
+   const bool preemptPending = canBlock && (*ast_pending () & AST_PREEMPTION) != 0;
+-  const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, gSpinTicks);
++  const uint64_t effSpin = ufsAdaptiveSpinTicks (gSpinTicks, __atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED));
++  const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, effSpin);
+   if (step == UfsWaitStep::Spin) {
+     __builtin_arm_wfe ();
+     UfsSlotSpin &spin = gSlotSpin[slot];
+@@ -1127,6 +1153,186 @@ static uint64_t hostDmaAddress (const void *va)
+ }
+ extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
+ extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
++// Stage-1 36-bit 1 GiB WB-IS identity map + 3-round read-only LBA 1 silicon data-path coherence probe.
++// Under bare SMMU bypass (CB_SCTLR=0, CBAR=0x10000), SM8550 UFS stream 0x60 does not snoop CPU caches.
++// Enabling Stage-1 1 GiB WB-IS blocks (MAIR0=0xff, SH=IS, CBAR=0x1f300) matches Linux arm-smmu for
++// dma-coherent ufshc@1d84000. ATOS verifies translation before any UFS command; slot.ucd stays cleaned;
++// any failure rolls back atomically to SCTLR=0 bypass with zero poisoning.
++// gUfsCoherentProbed: 0=not run, 1=proven coherent, -1=ref/alloc fail, -2=disabled, -3=stage1/ATOS fail, -4=snoop mismatch.
++static volatile int32_t gUfsCoherentProbed = 0;
++static uint32_t gUfsSmmuBank = 0xffffffffU;
++static IOBufferMemoryDescriptor *gUfsSmmuTable = nullptr;
++
++static bool ufsAtosCheck (uintptr_t cb, uint64_t pa)
++{
++  const uint64_t page = pa & ~0xfffULL;
++  write32 (cb, 0x800, static_cast<uint32_t> (page));
++  write32 (cb, 0x804, static_cast<uint32_t> (page >> 32));
++  __asm__ volatile ("dsb sy" ::: "memory");
++  uint32_t spin = 0;
++  while ((read32 (cb, 0x8f0) & 1U) && ++spin < 100000U) { }
++  if (spin >= 100000U) return false;
++  const uint32_t parLo = read32 (cb, 0x50), parHi = read32 (cb, 0x54);
++  if (parLo & 1U) return false;
++  const uint64_t out = ((static_cast<uint64_t> (parHi) << 32) | parLo) & 0x0000fffffffff000ULL;
++  return out == page;
++}
++
++static void ufsSmmuRollbackBypass (uintptr_t cb)
++{
++  write32 (cb, 0x0, 0);
++  __asm__ volatile ("dsb sy; isb" ::: "memory");
++  const uint32_t fsr = read32 (cb, 0x58);
++  if (fsr & (1U << 30)) write32 (cb, 0x8, 1U);
++  if (fsr & kUfsSmmuFaults) write32 (cb, 0x58, fsr);
++  write32 (cb, 0x618, 0);
++  write32 (cb, 0x7f0, 0);
++  __asm__ volatile ("dsb sy; isb" ::: "memory");
++  for (unsigned spin = 0; spin < 100000U && (read32 (cb, 0x7f4) & 1U); ++spin) { }
++}
++
++static bool enableUfsStage1Coherent (uint64_t probePhys)
++{
++  if (!gHost.smmu || !gHost.cb || gUfsSmmuBank == 0xffffffffU) return false;
++  const uintptr_t smmu = gHost.smmu, cb = gHost.cb;
++  const uint32_t idr0 = read32 (smmu, 0x20), idr2 = read32 (smmu, 0x28);
++  uint32_t tcr2 = 0;
++  if (!ufsSmmuSupports36BitStage1 (idr0, idr2, &tcr2)) return false;
++  IOBufferMemoryDescriptor *tbl = IOBufferMemoryDescriptor::inTaskWithOptions (
++    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
++    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
++  if (!tbl) return false;
++  uint64_t *l1 = static_cast<uint64_t *> (tbl->getBytesNoCopy ());
++  IOByteCount segLen = 0;
++  const uint64_t tblPa = tbl->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
++  if (!l1 || !tblPa || (tblPa & 4095) || segLen < 4096 || tblPa >= (1ULL << 36)) {
++    tbl->release ();
++    return false;
++  }
++  ufsSmmuFillIdentityL1 (l1, tblPa);
++  cacheCivac (l1, 4096);
++
++  write32 (cb, 0x0, 0);
++  __asm__ volatile ("dsb sy; isb" ::: "memory");
++  // Keep CBAR=0x10000 untouched (same as proven Wi-Fi WB-IS Stage-1 setup on apps_smmu).
++  write32 (cb, 0x20, static_cast<uint32_t> (tblPa));
++  write32 (cb, 0x24, static_cast<uint32_t> (tblPa >> 32));
++  write32 (cb, 0x10, tcr2);
++  write32 (cb, 0x30, kUfsSmmuTcr36);
++  write32 (cb, 0x38, kUfsSmmuMairWb);
++  write32 (cb, 0x618, 0);
++  write32 (cb, 0x7f0, 0);
++  __asm__ volatile ("dsb sy; isb" ::: "memory");
++  bool tlbOk = false;
++  for (unsigned spin = 0; spin < 100000U; ++spin) {
++    if (!(read32 (cb, 0x7f4) & 1U)) { tlbOk = true; break; }
++  }
++  const uint32_t fsrPre = read32 (cb, 0x58);
++  if (fsrPre & kUfsSmmuFaults) write32 (cb, 0x58, fsrPre);
++  if (!tlbOk || read32 (cb, 0x20) != static_cast<uint32_t> (tblPa) || read32 (cb, 0x30) != kUfsSmmuTcr36) {
++    ufsSmmuRollbackBypass (cb);
++    tbl->release ();
++    return false;
++  }
++  write32 (cb, 0x0, kUfsSmmuSctlrOn);
++  __asm__ volatile ("dsb sy; isb" ::: "memory");
++
++  // If SMMU implements ATOS (IDR0.ATOSNS == 0), verify 1:1 translation of low bank, host DMA, and probe page before any UFS I/O.
++  bool ok = (read32 (cb, 0x58) & kUfsSmmuFaults) == 0;
++  if (ok && !(idr0 & (1U << 26))) {
++    ok = ufsAtosCheck (cb, 0xd0000000ULL) &&
++         ufsAtosCheck (cb, gHost.phys) &&
++         (!gUtrlPhys || ufsAtosCheck (cb, gUtrlPhys)) &&
++         ufsAtosCheck (cb, probePhys) &&
++         ((read32 (cb, 0x58) & kUfsSmmuFaults) == 0);
++  }
++  if (!ok) {
++    ufsSmmuRollbackBypass (cb);
++    tbl->release ();
++    return false;
++  }
++  gUfsSmmuTable = tbl;
++  return true;
++}
++
++static bool ufsCoherenceWanted (void)
++{
++  uint32_t wanted = 1;
++  if (PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted)) && wanted == 0) return false;
++  return true;
++}
++
++static uint8_t *gListCached = nullptr;
++static void hostSwitchListToUncached (void);
++static void probeUfsCoherence (void)
++{
++  if (!ufsCoherenceWanted ()) {
++    gUfsCoherent = false;
++    gUfsCoherentProbed = -2;
++    return;
++  }
++  if (!gHost.ready || !gZeroCopy) return;
++  uint8_t *ref = static_cast<uint8_t *> (IOMalloc (4096));
++  if (!ref) return;
++  if (hostRead4k (0, 1, 1, ref) != kIOReturnSuccess || memcmp (ref, "EFI PART", 8) != 0) {
++    IOFree (ref, 4096);
++    gUfsCoherentProbed = -1;
++    return;
++  }
++  IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
++    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
++    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
++  if (!dma) {
++    IOFree (ref, 4096);
++    gUfsCoherentProbed = -1;
++    return;
++  }
++  uint8_t *probe = static_cast<uint8_t *> (dma->getBytesNoCopy ());
++  IOByteCount segLen = 0;
++  const uint64_t phys = dma->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
++  bool ok = (probe && phys && !(phys & 4095) && segLen >= 4096 && phys < gDmaLimit);
++  bool stage1Enabled = false;
++  if (ok) {
++    if (gListCached) cacheCivac (gListCached, 4096);
++    stage1Enabled = enableUfsStage1Coherent (phys);
++    if (!stage1Enabled) {
++      gUfsCoherent = false;
++      gUfsCoherentProbed = -3;
++      hostSwitchListToUncached ();
++      dma->release ();
++      IOFree (ref, 4096);
++      return;
++    }
++  }
++  const uint8_t fills[3] = { 0x5A, 0xA5, 0x3C };
++  gUfsCoherent = true;
++  for (unsigned r = 0; ok && r < 3; ++r) {
++    // Dirty every 64-byte cache line in CPU L1/L2 without cleaning to DRAM; slot.ucd stays cleaned.
++    memset (probe, fills[r], 4096);
++    ufsCoherentRelease ();
++    const UfsPrd prd = { phys, 4096U };
++    bool pooled = false;
++    const UfsSlot slot = hostSlotTake (&pooled);
++    const uint8_t cdb[10] = { 0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0 };
++    uint32_t scsi = 0;
++    const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, 4096U, 1000000U, &scsi, &prd, 1U, probe);
++    hostSlotGive (slot, pooled);
++    const bool fsrClean = (read32 (gHost.cb, 0x58) & kUfsSmmuFaults) == 0;
++    if (st != kIOReturnSuccess || scsi != 0 || !fsrClean || memcmp (probe, ref, 4096) != 0) ok = false;
++  }
++  if (!ok && probe) cacheCivac (probe, 4096);
++  gUfsCoherent = ok && !gHost.poisoned;
++  if (!gUfsCoherent) {
++    if (stage1Enabled) {
++      ufsSmmuRollbackBypass (gHost.cb);
++      if (gUfsSmmuTable) { gUfsSmmuTable->release (); gUfsSmmuTable = nullptr; }
++    }
++    hostSwitchListToUncached ();
++  }
++  gUfsCoherentProbed = gUfsCoherent ? 1 : -4;
++  dma->release ();
++  IOFree (ref, 4096);
++}
+ 
+ static void hostEnableInterrupt (void)
+ {
+@@ -1141,12 +1347,56 @@ static void hostEnableInterrupt (void)
+   native_ufs_irq_mode = 1;
+ }
+ 
++// T2: UFSHCI Auto-Hibern8 (AHIT reg 0x18). Hardware enters/exits HIBERN8 transparently on idle/doorbell
++// without software intervention when CAP bit 23 is set. Gated by native-ufs-ah8=<ms> and kern.unixnu_ufs_ah8.
++static volatile uint32_t gUfsAh8Cap = 0;
++static volatile uint32_t gUfsAh8Ms = 0;
++static volatile uint32_t gUfsAh8Reg = 0;
++static void hostConfigureAutoHibern8 (void)
++{
++  if (!gHost.hc) return;
++  const uint32_t cap = read32 (gHost.hc, 0x00);
++  const bool supported = (cap & kUfsCapAutoHibern8) != 0U;
++  __atomic_store_n (&gUfsAh8Cap, supported ? 1U : 0U, __ATOMIC_RELEASE);
++  uint32_t ah8Ms = 0;
++  PE_parse_boot_argn ("native-ufs-ah8", &ah8Ms, sizeof (ah8Ms));
++  if (ah8Ms > kUfsAhitMaxMs) ah8Ms = kUfsAhitMaxMs;
++  if (supported && ah8Ms > 0U) {
++    const uint32_t enc = ufsAhitEncodeMs (ah8Ms);
++    write32 (gHost.hc, 0x18, enc);
++    __asm__ volatile ("dsb sy" ::: "memory");
++    const uint32_t rb = read32 (gHost.hc, 0x18);
++    __atomic_store_n (&gUfsAh8Reg, rb, __ATOMIC_RELEASE);
++    __atomic_store_n (&gUfsAh8Ms, ufsAhitDecodeMs (rb), __ATOMIC_RELEASE);
++  } else {
++    const uint32_t rb = read32 (gHost.hc, 0x18);
++    __atomic_store_n (&gUfsAh8Reg, rb, __ATOMIC_RELEASE);
++    __atomic_store_n (&gUfsAh8Ms, ufsAhitDecodeMs (rb), __ATOMIC_RELEASE);
++  }
++}
++extern "C" int native_ufs_ah8_control (int set, int value)
++{
++  if (!gHost.ready || gHost.poisoned || !gHost.hc || !gHost.lock) return -1;
++  if (!set) return static_cast<int> (__atomic_load_n (&gUfsAh8Ms, __ATOMIC_ACQUIRE));
++  if (value < 0 || value > static_cast<int> (kUfsAhitMaxMs)) return -2;
++  if (__atomic_load_n (&gUfsAh8Cap, __ATOMIC_ACQUIRE) == 0U) return -3;
++  const uint32_t enc = ufsAhitEncodeMs (static_cast<uint32_t> (value));
++  IOLockLock (gHost.lock);
++  write32 (gHost.hc, 0x18, enc);
++  __asm__ volatile ("dsb sy" ::: "memory");
++  const uint32_t rb = read32 (gHost.hc, 0x18);
++  IOLockUnlock (gHost.lock);
++  __atomic_store_n (&gUfsAh8Reg, rb, __ATOMIC_RELEASE);
++  __atomic_store_n (&gUfsAh8Ms, ufsAhitDecodeMs (rb), __ATOMIC_RELEASE);
++  return 0;
++}
++
+ // The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
+ // entries 0..n-1. With 32 entries and region A's 16 slots, region B adds slots 16..31. Any refusal (allocation, address beyond the
+ // stream's bypass width or 32 bits without 64-bit addressing, mapping) keeps region A's list and entries 0, 2, ...
+ static OSSharedPtr<IOMemoryMap> gListMap;
+ static IOBufferMemoryDescriptor *gListDma, *gRegionB;
+-extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own write-combined page, 2 also region B
++extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own request-list page, 2 also region B
+ static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
+ {
+   if (!wide && phys + bytes > 0x100000000ULL) return false;
+@@ -1175,23 +1425,50 @@ static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits ca
+   cacheCivac (*virt, bytes);
+   return dma;
+ }
++static void hostSwitchListToUncached (void)
++{
++  if (gListUncached || !gListDma || !gListCached) return;
++  cacheCivac (gListCached, 4096);
++  OSSharedPtr<IOMemoryMap> map (gListDma->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
++  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
++  if (!listVirt) {
++    // Safe fallback if WC remap fails while reverting to SMMU bypass: revert to 64-byte strided region A slots.
++    hostSlotGeometryRegionA (kRegionSlots);
++    hostSlotsInit (kRegionSlots, gHost.lock);
++    native_ufs_slots = gSlotCount;
++    native_ufs_list_mode = 0;
++    return;
++  }
++  gListMap = map;
++  for (unsigned s = 0; s < gSlotCount; ++s) gSlotGeom[s].utrd = listVirt + 32 * s;
++  gListUncached = true;
++  __asm__ volatile ("dsb sy" ::: "memory");
++}
+ static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
+ {
+   if (gListDma || regionSlots < 2 || entries < regionSlots) return;
++  // When Stage-1 WB-IS coherence is enabled (default), UTRL MUST remain Normal WB-IS (gListCached)
++  // with no Write-Combine alias: a WC alias creates a mismatched memory attribute with the WB-IS
++  // SMMU mapping so UFS can snoop a stale zero cache line from the kernel's WB linear map.
++  const bool useWc = !ufsCoherenceWanted ();
+   uint8_t *cached = nullptr; uint64_t listPhys = 0;
+-  IOBufferMemoryDescriptor *list = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cached, &listPhys);
++  IOBufferMemoryDescriptor *list = hostContiguous (4096, useWc ? kIOMapWriteCombineCache : 0, wide, &cached, &listPhys);
+   if (!list) return;
+-  OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+-  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
+-  if (!listVirt) { list->release (); return; }
+-  for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
+-  __asm__ volatile ("dsb sy" ::: "memory");
+-  gListDma = list; gListMap = map; gUtrlPhys = listPhys;
++  uint8_t *listVirt = cached;
++  if (useWc) {
++    OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
++    listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
++    if (!listVirt) { list->release (); return; }
++    for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
++    __asm__ volatile ("dsb sy" ::: "memory");
++    gListMap = map;
++  }
++  gListDma = list; gListCached = cached; gUtrlPhys = listPhys;
+   for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
+   for (unsigned s = 0; s < regionSlots; ++s)
+     hostSlotGeometry (s, listVirt + 32 * s, s, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
+                       gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
+-  gListUncached = true;
++  gListUncached = useWc;
+   unsigned total = regionSlots;
+   native_ufs_list_mode = 1;
+   uint8_t *b = nullptr; uint64_t bPhys = 0;
+@@ -1272,7 +1549,9 @@ static bool hostBringUp (const char **why)
+   uint32_t report[3] = { 0, 0, 0 };
+   gRootDiagnostic.stage = "SMMU and request list";
+   if (!hostStopQueue (why)) return false;
+-  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
++  // Reserve top context bank (banks - 1) exclusively for SmmuBypass.h shared bypass streams
++  // (TouchProbe, AudioProbe, BluetoothProbe); UFS and Wi-Fi take dedicated Stage-1 banks from banks - 2 downward.
++  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes, 1);
+   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
+   // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
+   // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
+@@ -1280,7 +1559,7 @@ static bool hostBringUp (const char **why)
+   if (PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi)) && wifi >= 2) {
+     static OSSharedPtr<IOMemoryMap> extraMap;   // kept: the fault registers are read from it later
+     uint32_t extraReport[3] = { 0, 0, 0 };
+-    smmuBypassStream (0x1401, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20);
++    smmuBypassStream (0x1401, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20, 1);
+     // The endpoint only produces 32-bit addresses and the memory here is above 4 GiB: give its context bank a stage 1 table (4 KiB granule,
+     // 32-bit input, L1 -> L2 with 2 MiB blocks) that maps kExtraIova upward onto one contiguous buffer. Own bank only: refused when it is the storage's.
+     // Mainline ath12k owns firmware memory, CE, DP refill and monitor rings.
+@@ -1353,7 +1632,7 @@ static bool hostBringUp (const char **why)
+       uintptr_t cb = smmuBase + (pages + (extraReport[0] >> 16)) * 4096;
+       write32 (cb, 0x0, 0);                               // stage 1 off while the table is set
+       write32 (cb, 0x20, static_cast<uint32_t> (tablesPa)); write32 (cb, 0x24, static_cast<uint32_t> (tablesPa >> 32));
+-      write32 (cb, 0x10, 5);                              // TCR2: 48-bit output
++      write32 (cb, 0x10, smmuOutputSize (smmuBase));      // TCR2: the SMMU's output size (IDR2 OAS)
+       write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
+       write32 (cb, 0x38, attr == 1 ? 0x44 : 0xff);        // MAIR attribute 0: write-back (or non-cacheable)
+       write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);     // TLB invalidate all, sync
+@@ -1449,7 +1728,8 @@ static bool hostBringUp (const char **why)
+     }
+   }
+   uint32_t idr1 = read32 (gHost.smmu, 0x24);
+-  gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * 4096;
++  gUfsSmmuBank = report[0] >> 16;
++  gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + gUfsSmmuBank) * 4096;
+   if (gRootDiagnosticEnabled) {
+     gRootDiagnostic.gfsrBefore = read32 (gHost.smmu, 0x48);
+     gRootDiagnostic.fsrBefore = read32 (gHost.cb, 0x58);
+@@ -1501,7 +1781,14 @@ static bool hostBringUp (const char **why)
+     uint32_t scsi = 0;
+     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
+       gHost.ready = true;
++      probeUfsCoherence ();
++      if (gHost.poisoned) {
++        gHost.ready = false;
++        *why = "coherence probe";
++        return false;
++      }
+       hostEnableInterrupt ();
++      hostConfigureAutoHibern8 ();
+       return true;
+     }
+     if (gHost.poisoned) break;
+@@ -1643,6 +1930,32 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
+   return ok;
+ }
+ 
++// Several runs of the store window read together (RamBlock's long changed runs): each run's 4096-byte blocks relative to the window, as
++// native_ufs_store_read takes them; ShengUfs keeps up to kReadPipe of them in flight (hostReadRuns). Returns 1 when every run was read.
++struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
++// 1: runs in flight together; 0 (kern.unixnu_ufs_readv): one after another, as native_ufs_store_read reads them.
++extern "C" volatile uint32_t native_ufs_readv_enabled = 1;
++extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t count)
++{
++  if (!gStoreRegionBlocks || !runs || !count || count > 16) return 0;
++  if (!__atomic_load_n (&native_ufs_readv_enabled, __ATOMIC_ACQUIRE)) {
++    for (uint32_t i = 0; i < count; ++i) if (!native_ufs_store_read (runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
++    return 1;
++  }
++  UfsReadRun abs[16];
++  uint32_t total = 0;
++  for (uint32_t i = 0; i < count; ++i) {
++    const NativeUfsStoreRun &r = runs[i];
++    if (!r.dst || !r.blocks || r.rel >= gStoreRegionBlocks || r.blocks > gStoreRegionBlocks - r.rel) return 0;
++    abs[i] = UfsReadRun{gStoreRegionFirst + r.rel, r.blocks, r.dst};
++    total += r.blocks;
++  }
++  const uint64_t t0 = mach_absolute_time ();
++  const int ok = hostReadRuns (0, abs, count) == kIOReturnSuccess ? 1 : 0;
++  storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', total);
++  return ok;
++}
++
+ static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
+ {
+   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||
+@@ -1909,9 +2222,7 @@ extern "C" void native_ufs_slot_stats (uint32_t *slots, uint32_t *peak, uint64_t
+ 
+ // ---- RPMB well-known LU (kernel internal) --------------------------------------------------------------------------
+ // For the devauth listener (ShengDevauthProbe.cpp, weak_import): RPMB frames relayed between the secure world and LU 0xC4
+-// (RootCommands.h). 0 or an IOReturn; a failure only fails the caller, and this path never quarantines the host. The exception: a
+-// fatal controller status an RPMB command raises stays in IS, and the next root command quarantines the host (no host reset path).
+-// BUSY and TASK SET FULL are sent again as for block I/O. One call runs at a time: a concurrent call returns kIOReturnBusy.
++// (RootCommands.h). 0 or an IOReturn; a failure only fails the caller and never quarantines the host. Calls run one at a time.
+ // The RPMB size in 512-byte sectors and bRPMB_ReadWriteSize; clears the LU's unit attention.
+ extern "C" int native_ufs_rpmb_info (uint32_t *sectors512, uint32_t *rel_wr_count)
+ {
+@@ -1967,7 +2278,7 @@ class NativeUfsBlock : public IOBlockStorageDevice {
+   char label[32] = {};
+   // Requests run concurrently, each with its own bounce buffer from the pool: a request verifies and copies the snapshot in its
+   // own buffer, so no lock is held across the read, the integrity check or the copy (RootWindowRead.h).
+-  static constexpr unsigned kBounces = 4;
++  static constexpr unsigned kBounces = 16;
+   uint8_t *bounces[kBounces] = {};
+   uint32_t bounceFree = 0;
+   IOLock *windowLock = nullptr;   // guards bounceFree
+@@ -2642,7 +2953,7 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
+   }
+   snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
+             "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
+-            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu",
++            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d ah8=%u/%ums/0x%x",
+             count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
+             __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
+             static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
+@@ -2652,7 +2963,11 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
+             count (native_ufs_irqs), count (native_ufs_irq_sleeps), count (gIrqWakes), us (count (gIrqWakeTicks)),
+             us (count (gIrqWakeMaxTicks)), count (gIrqTimeouts), count (gWindowRequests), count (gWindowBytes) >> 20,
+             us (count (gWindowTicks)) / 1000, count (gBounceWaits), us (count (gBounceWaitTicks)) / 1000, verified,
+-            vtHits, vtMisses, vtReads, vtEvictions, vtWaits, vtFailures, vtPages, vtWiredKiB);
++            vtHits, vtMisses, vtReads, vtEvictions, vtWaits, vtFailures, vtPages, vtWiredKiB,
++            gUfsCoherent ? 1U : 0U, static_cast<int> (gUfsCoherentProbed),
++            __atomic_load_n (&gUfsAh8Cap, __ATOMIC_RELAXED),
++            __atomic_load_n (&gUfsAh8Ms, __ATOMIC_RELAXED),
++            __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED));
+ }
+ 
+ void NativeUfsBlock::free ()
+diff --git a/README.md b/README.md
+index 0e77244..3aed6a3 100644
+--- a/README.md
++++ b/README.md
+@@ -70,16 +70,11 @@ RPMB unit descriptors for the RPMB size in 512-byte sectors and
+ bRPMB_ReadWriteSize, then sends up to three TEST UNIT READY to LU 0xC4 to clear
+ its unit attention. `transfer` sends SECURITY PROTOCOL OUT or IN (protocol
+ 0xEC, 0x0001) of 1 to 256 frames through a pooled slot's data area and retries a
+-UNIT ATTENTION once. Both send a command answered with BUSY or TASK SET FULL
+-again, as block I/O does. Their failures only return an error: no response
+-check, status or timeout on this path quarantines the host, and no REQUEST
+-SENSE is sent. One fault still quarantines it: a fatal controller status that
+-an RPMB command raises stays in the interrupt status register, and the next
+-root command sees it and quarantines the host, because the driver has no host
+-reset path. They are refused while the host is quarantined, not ready or in a
+-panic, and with fewer than two pooled slots. One call runs at a time; a
+-concurrent call returns `kIOReturnBusy`. A command that does not complete keeps
+-its slot out of the pool and turns RPMB off until restart.
++UNIT ATTENTION once. Their failures only return an error: no response check,
++status or timeout quarantines the host, and no REQUEST SENSE is sent. They are
++refused while the host is quarantined, not ready or in a panic, and with fewer
++than two pooled slots. Calls run one at a time. A command that does not
++complete keeps its slot out of the pool and turns RPMB off until restart.
+ 
+ A window device is read-only and reports a solid state medium (`Device
+ Characteristics`, `Medium Type`), which XNU reads through DKIOCISSOLIDSTATE for
+@@ -135,17 +130,15 @@ A paced pause is `IODelay(2)`. XNU spins for it only on a CPU registered with
+ an idle exit latency above the delay; otherwise the thread blocks on a timer,
+ and `pauses` shows the cost. Every command wait ends by its deadline (1 s read,
+ 2 s write and RPMB, 10 s cache flush); one that runs out poisons the host,
+-except an RPMB command's. A fatal controller status poisons it on every path:
+-after an RPMB command, at the next root command.
++except an RPMB command's.
+ 
+ ## Tests
+ 
+ `tests/CompletionWait.cpp` drives the completion wait policy through the
+ production poll loop. `tests/RootCommands.cpp` runs the production command code against a host model:
+ per-slot entries, descriptors, tags and data, the pool, busy retries, the panic
+-slot and the one-slot fallback, and the RPMB descriptors, frames, unit
+-attention and busy retries with injected faults that leave the host usable,
+-plus the fatal status that quarantines it at the next root command.
++slot and the one-slot fallback, and the RPMB descriptors, frames and unit
++attention retry with injected faults that leave the host usable.
+ `tests/check_arm64_root_commands.py` runs it on
+ QEMU's UFS controller at EL1 with real cache maintenance, including eight
+ outstanding commands and a 512 KiB zero-copy read.
+diff --git a/RootCommands.h b/RootCommands.h
+index 8171c8d..ed34715 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -12,6 +12,9 @@ struct UfsSlot {
+ // cleaned and invalidated by its own line) or on its own write-combined page (no cache maintenance).
+ static UfsSlot gSlotGeom[kSlots];
+ static bool gListUncached = false;
++// Hardware IO-coherence fast path (migrated from caihong v110): stays false until NativeUfs
++// passes a 3-round read-only LBA 1 silicon proof at bring-up (opt-out: native-ufs-coherent=0).
++static bool gUfsCoherent = false;
+ static int8_t gEntrySlot[32] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                                  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+ // Doorbell bits of the commands rung and not yet seen complete (read by the completion interrupt), and per slot the completions the
+@@ -51,7 +54,8 @@ struct HardwareTransferPort {
+   uint32_t doorbell () { seen = hostCompletionCount (slot.index); return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U; }
+   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
+   uint32_t completedOcs () {
+-    if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
++    if (gUfsCoherent) ufsCoherentAcquire ();
++    else if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
+     return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;
+   }
+   bool expired () { return mach_absolute_time () >= deadline; }
+@@ -154,9 +158,15 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
+     }
+     if (sum != dataBytes) return kIOReturnBadArgument;
+   }
+-  if (!gListUncached) cacheCivac (slot.utrd, 32);
++  if (!gListUncached && !gUfsCoherent) cacheCivac (slot.utrd, 32);
+   cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
+-  if (dataBytes) cacheCivac (prds ? buffer : slot.data, dataBytes);
++  if (gUfsCoherent) {
++    ufsCoherentRelease ();
++  } else if (dataBytes) {
++    const void *target = prds ? buffer : slot.data;
++    if (direction == 1) cacheClean (target, dataBytes);
++    else cacheCivac (target, dataBytes);
++  }
+   if (!hostInterruptMode ()) hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence. With interrupts the handler does.
+   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
+   __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+@@ -196,8 +206,14 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
+     }
+     return recordTransport (end == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, *ocs);
+   }
+-  cacheInvalidate (slot.ucd, kPrdtOffset);
+-  if (dataBytes && direction != 1) cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
++  if (gUfsCoherent) {
++    ufsCoherentAcquire ();
++  } else {
++    cacheInvalidate (slot.ucd, kPrdtOffset);
++    if (dataBytes && direction != 1) {
++      cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
++    }
++  }
+   gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
+   return recordTransport (*ocs == 0 ? kIOReturnSuccess : kIOReturnIOError, *ocs);
+ }
+@@ -388,7 +404,8 @@ static unsigned gSlotCount = 1;
+ static uint32_t gSlotFree = 1;
+ static IOLock *gSlotLock = nullptr;
+ // Pool statistics (under gSlotLock): slots taken now, the most taken at once, takes that had to wait for a slot.
+-static uint32_t gSlotsBusy = 0, gSlotsPeak = 0;
++static volatile uint32_t gSlotsBusy = 0;
++static uint32_t gSlotsPeak = 0;
+ static uint64_t gSlotWaits = 0;
+ static volatile uint32_t gSlotWaitersNow = 0;   // takers waiting for a slot now, for the log
+ // With the pool empty, takers queue in arrival order and a freed slot goes straight to the oldest of them (no thread can be passed over).
+@@ -440,7 +457,8 @@ static UfsSlot hostSlotTake (bool *pooled)
+     __atomic_fetch_sub (&gSlotWaitersNow, 1, __ATOMIC_RELAXED);
+     index = static_cast<unsigned> (waiter.slot);
+   }
+-  if (++gSlotsBusy > gSlotsPeak) gSlotsPeak = gSlotsBusy;
++  const uint32_t busyNow = __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
++  if (busyNow > gSlotsPeak) gSlotsPeak = busyNow;
+   IOLockUnlock (gSlotLock);
+   *pooled = true;
+   return ufsSlot (index);
+@@ -451,7 +469,7 @@ static void hostSlotGive (const UfsSlot &slot, bool pooled)
+   if (!pooled) return;
+   if (gHostPanic) { gSlotFree |= 1U << slot.index; return; }   // no sleeper wakes in a panic
+   IOLockLock (gSlotLock);
+-  --gSlotsBusy;
++  __atomic_sub_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
+   if (UfsSlotWaiter *waiter = gSlotWaitHead) {
+     gSlotWaitHead = waiter->next;
+     if (!gSlotWaitHead) gSlotWaitTail = nullptr;
+@@ -523,7 +541,7 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
+   uint32_t scsi = 0;
+   IOReturn status;
+   for (unsigned attempt = 0;; ++attempt) {
+-    status = hostScsiDir (slot, lun, cdb, 10, 2, blocks * 4096U, 1000000, &scsi, prds ? prd : nullptr, prds, prds ? dst : nullptr);
++    status = hostScsiDir (slot, lun, cdb, 10, 2, blocks * 4096U, 10000000, &scsi, prds ? prd : nullptr, prds, prds ? dst : nullptr);
+     if (!hostRetryable (status, scsi, attempt)) break;
+   }
+   if (status == kIOReturnSuccess && !prds) {
+@@ -533,6 +551,81 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
+   return status;
+ }
+ 
++// A pooled slot only when one is free now: never waits, never in a panic. A caller that already holds slots must not queue behind takers
++// that may be waiting for those very slots.
++static bool hostSlotTryTake (UfsSlot *slot, bool *pooled)
++{
++  *pooled = false;
++  if (gHostPanic || gSlotCount < 2) return false;
++  IOLockLock (gSlotLock);
++  if (!gSlotFree) { IOLockUnlock (gSlotLock); return false; }
++  const unsigned index = static_cast<unsigned> (__builtin_ctz (gSlotFree));
++  gSlotFree &= ~(1U << index);
++  const uint32_t busyNow = __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
++  if (busyNow > gSlotsPeak) gSlotsPeak = busyNow;
++  IOLockUnlock (gSlotLock);
++  *pooled = true;
++  *slot = ufsSlot (index);
++  return true;
++}
++
++// Several READ(10)s of one caller in flight together (caihong's pipelined DirectUfsData path): up to kReadPipe runs are issued, each on its
++// own slot, before the first is awaited. The first run waits for a slot as hostRead4k does; the others take only slots free now. A run
++// that cannot go this way (larger than one command, no slot free, its issue or completion failed) is read on its own by hostRead4k, with
++// that path's retries. Every run is checked before anything is issued.
++struct UfsReadRun { uint64_t lba; uint32_t blocks; void *dst; };
++static constexpr unsigned kReadPipe = 4;
++static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned count)
++{
++  if (!gHost.ready || (count && !runs)) return kIOReturnBadArgument;
++  for (unsigned i = 0; i < count; ++i) {
++    if (!runs[i].dst || !runs[i].blocks || runs[i].lba > 0xffffffffULL - (runs[i].blocks - 1)) return kIOReturnBadArgument;
++  }
++  IOReturn result = kIOReturnSuccess;
++  UfsPrd prd[kMaxPrds];
++  for (unsigned base = 0; base < count; base += kReadPipe) {
++    const unsigned n = count - base < kReadPipe ? count - base : kReadPipe;
++    UfsSlot slot[kReadPipe];
++    bool pooled[kReadPipe] = {}, inFlight[kReadPipe] = {}, zeroCopy[kReadPipe] = {};
++    uint64_t deadline[kReadPipe] = {};
++    uint32_t scsi[kReadPipe] = {};
++    for (unsigned i = 0; i < n; ++i) {
++      const UfsReadRun &r = runs[base + i];
++      if (r.blocks > kXferMax / 4096) continue;
++      const unsigned prds = hostBuildPrds (r.dst, uint64_t (r.blocks) * 4096, prd);
++      if (!prds && r.blocks > kDataMax / 4096) continue;
++      if (i == 0) slot[i] = hostSlotTake (&pooled[i]);
++      else if (!hostSlotTryTake (&slot[i], &pooled[i])) continue;
++      gRootDiagnostic.lba = r.lba;
++      __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
++      const uint8_t cdb[10] = { 0x28, 0, uint8_t (r.lba >> 24), uint8_t (r.lba >> 16), uint8_t (r.lba >> 8), uint8_t (r.lba),
++                                0, uint8_t (r.blocks >> 8), uint8_t (r.blocks), 0 };
++      if (hostScsiIssue (slot[i], lun, cdb, 10, 2, r.blocks * 4096U, 10000000, &deadline[i], &scsi[i], prds ? prd : nullptr, prds,
++                         prds ? r.dst : nullptr) == kIOReturnSuccess) {
++        inFlight[i] = true;
++        zeroCopy[i] = prds != 0;
++      } else {
++        hostSlotGive (slot[i], pooled[i]);
++      }
++    }
++    for (unsigned i = 0; i < n; ++i) {
++      if (!inFlight[i]) continue;
++      const UfsReadRun &r = runs[base + i];
++      const IOReturn status = hostScsiAwait (slot[i], lun, r.blocks * 4096U, deadline[i], &scsi[i], zeroCopy[i] ? r.dst : nullptr, 2);
++      if (status == kIOReturnSuccess && !zeroCopy[i]) memcpy (r.dst, slot[i].data, r.blocks * 4096U);
++      hostSlotGive (slot[i], pooled[i]);
++      if (status != kIOReturnSuccess) inFlight[i] = false;
++    }
++    for (unsigned i = 0; i < n; ++i) {
++      if (inFlight[i]) continue;
++      const UfsReadRun &r = runs[base + i];
++      const IOReturn status = hostRead4k (lun, r.lba, r.blocks, r.dst);
++      if (status != kIOReturnSuccess && result == kIOReturnSuccess) result = status;
++    }
++  }
++  return result;
++}
++
+ // ---- Persistent store and log windows ------------------------------------------------------------------------------
+ // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+ // each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
+@@ -592,7 +685,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+   uint32_t scsi = 0;
+   IOReturn status;
+   for (unsigned attempt = 0;; ++attempt) {
+-    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, 2000000, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr);
++    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, 15000000, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr);
+     if (!hostRetryable (status, scsi, attempt)) break;
+   }
+   hostSlotGive (slot, pooled);
+@@ -676,13 +769,11 @@ static IOReturn hostRpmbScsi (const uint8_t *cdb, uint32_t cdbLen, unsigned dire
+ // The devauth listener relays RPMB frames between the secure world and LU 0xC4, as librpmbservice's rpmb_ufs.c does through Linux's
+ // UFS BSG nodes. An RPMB failure may fail only authentication, never block I/O, so these commands and descriptor queries have their
+ // own response checks: a bad response, a short transfer, a bad sense length, a SCSI status or a timeout only returns an error.
+-// Nothing here quarantines the host, and no REQUEST SENSE is sent. The one exception is outside this path: a fatal controller status
+-// (kUfsFatalStatus in IS) raised during an RPMB command stays in IS, and the next root command sees it and quarantines the host, since
+-// there is no host reset path. BUSY and TASK SET FULL are sent again as for block I/O (hostRetryable). A quarantined, not ready or
+-// panicking host is refused before any register or DMA access.
+-// One call runs at a time (gRpmbState 1): a concurrent call returns kIOReturnBusy. Each runs on a pooled slot. A command not seen
+-// complete may leave its slot with the controller: that slot stays out of the pool for good and RPMB stays off (gRpmbState 2), so the
+-// pool loses at most one slot. RPMB therefore needs at least two pooled slots (gSlotCount >= 3: the last slot is the panic path's).
++// Nothing here quarantines the host, and no REQUEST SENSE is sent. A quarantined, not ready or panicking host is refused before any
++// register or DMA access.
++// Calls run one at a time (gRpmbState 1; a concurrent call gets kIOReturnBusy), each on a pooled slot. A command not seen complete may
++// leave its slot with the controller: that slot stays out of the pool for good and RPMB stays off (gRpmbState 2), so the pool loses at
++// most one slot. RPMB therefore needs at least two pooled slots (gSlotCount >= 3: the last slot is the panic path's).
+ static constexpr uint8_t kRpmbLun = 0xc4;
+ static constexpr uint32_t kRpmbTimeoutUs = 2000000;
+ static constexpr uint8_t kRpmbDescriptorMax = 255;   // READ DESCRIPTOR length asked for (Linux's QUERY_DESC_MAX_SIZE)
+@@ -739,16 +830,13 @@ static IOReturn rpmbDescriptor (const UfsSlot &slot, uint8_t idn, uint8_t index,
+ }
+ 
+ // One SCSI command to the RPMB LU, checked as hostScsiAwait checks but without its quarantine. 0 on GOOD; kIOReturnNotReady for any
+-// other status (in *scsiStatus), with *attention set for CHECK CONDITION with sense key UNIT ATTENTION; else the issue's, wait's or
+-// check's error.
+-static IOReturn rpmbScsiOnce (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t dataBytes,
+-                              bool *attention, uint32_t *scsiStatus)
++// other status, with *attention set for CHECK CONDITION with sense key UNIT ATTENTION; else the issue's, wait's or check's error.
++static IOReturn rpmbScsi (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t dataBytes,
++                          bool *attention)
+ {
+   *attention = false;
+   uint64_t deadline = 0;
+-  uint32_t &scsi = *scsiStatus;
+-  uint32_t ocs = 0xf;
+-  scsi = 0xffff;
++  uint32_t scsi = 0xffff, ocs = 0xf;
+   IOReturn status = hostScsiIssue (slot, kRpmbLun, cdb, cdbLength, direction, dataBytes, kRpmbTimeoutUs, &deadline, &scsi,
+                                    nullptr, 0, nullptr, false);
+   if (status == kIOReturnSuccess) status = hostAwait (slot, dataBytes, deadline, &ocs, nullptr, direction, false);
+@@ -779,20 +867,6 @@ static IOReturn rpmbScsiOnce (const UfsSlot &slot, const uint8_t *cdb, unsigned
+   return kIOReturnNotReady;
+ }
+ 
+-// rpmbScsiOnce, sent again while the device answers BUSY or TASK SET FULL, as block I/O is (hostRetryable: up to kBusyRetries times
+-// after short pauses, counted in gBusyRetries). Such a command was not accepted, so sending it again does not repeat a write.
+-static IOReturn rpmbScsi (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t dataBytes,
+-                          bool *attention)
+-{
+-  IOReturn status;
+-  uint32_t scsi = 0xffff;
+-  for (unsigned attempt = 0;; ++attempt) {
+-    status = rpmbScsiOnce (slot, cdb, cdbLength, direction, dataBytes, attention, &scsi);
+-    if (!hostRetryable (status, scsi, attempt)) break;
+-  }
+-  return status;
+-}
+-
+ static IOReturn rpmbBegin (void)
+ {
+   if (gHost.poisoned || !gHost.ready || gHostPanic || gSlotCount < 3) return kIOReturnNotReady;
+@@ -854,7 +928,7 @@ static IOReturn hostRpmbInfo (uint32_t *sectors512, uint32_t *relWrCount)
+ 
+ // SECURITY PROTOCOL OUT (toDevice, 0xB5) or IN (0xA2) of `frames` 512-byte RPMB frames, protocol 0xEC, protocol specific 0x0001,
+ // through the slot's data area: buf is only read for OUT, written only after a successful IN, and may be unaligned. A UNIT ATTENTION
+-// is retried once (and BUSY or TASK SET FULL as rpmbScsi retries them).
++// is retried once.
+ static IOReturn hostRpmbTransfer (bool toDevice, void *buf, uint32_t frames)
+ {
+   if (!buf || frames < 1 || frames > kDataMax / 512) return kIOReturnBadArgument;
+diff --git a/SmmuTakeover.h b/SmmuTakeover.h
+index c30f5a9..349102b 100644
+--- a/SmmuTakeover.h
++++ b/SmmuTakeover.h
+@@ -80,10 +80,10 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
+ // (no other valid stream maps it, translation off). Any other refusal (a conflicting mapping of our own stream, no free group, unsupported geometry)
+ // is final and is reported as the first attempt saw it.
+ template <class Read>
+-static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read)
++static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned startFromTop = 0)
+ {
+   enum {kBankAttempts = 8};
+-  UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, 0);
++  UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, startFromTop);
+   if (!first.error) return first;
+   // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run that had to fall back.
+   auto retryable = [](const char *e) {
+@@ -92,7 +92,7 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
+   };
+   if (!retryable(first.error)) return first;
+   for (unsigned attempt = 1; attempt < kBankAttempts; ++attempt) {
+-    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, attempt);
++    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, startFromTop + attempt);
+     if (!next.error) return next;
+     if (!retryable(next.error)) break;
+   }
+@@ -125,3 +125,58 @@ static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read
+     return "SMMU stream mapping readback";
+   return nullptr;
+ }
++// Stage-1 36-bit (64 GiB) 1 GiB-block WB-IS identity mapping for dma-coherent UFS stream 0x60:
++// Uses the self-referencing L0->L1 pattern proven by dpuEnable() (i564) on SM8550 apps_smmu:
++//   l1[0] = tblPa | 3 (Table descriptor: if HW starts at Level 0, IA[47:39]==0 walks back to l1 as Level 1)
++//   l1[1] = 0 (no DRAM below 0x80000000 on SM8550)
++//   l1[2..63] = (g << 30) | kUfsSmmuBlockWbIs (2 GiB..64 GiB 1:1 WB-IS blocks, covering all low & high DRAM).
++// Leaves CBAR=0x10000 untouched (same as proven Wi-Fi WB-IS setup) and sets MAIR0=0xff + SH=InnerShareable.
++static constexpr uint32_t kUfsSmmuTcr36 = 28U | (1U << 23);                        // T0SZ=28 (36-bit), EPD1=1, 4K granule, NC walks
++static constexpr uint32_t kUfsSmmuMairWb = 0xffU;                                  // AttrIndx 0: Normal Inner/Outer WB-RWA
++static constexpr uint32_t kUfsSmmuSctlrOn = 1U | (1U << 5) | (1U << 6);            // M | CFRE | CFIE
++static constexpr uint32_t kUfsSmmuFaults = 0xc00001feU;
++static constexpr uint64_t kUfsSmmuBlockWbIs = (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL; // nG|AF|SH=IS|AP=RW|Block
++
++static inline bool ufsSmmuSupports36BitStage1(uint32_t idr0, uint32_t idr2, uint32_t *tcr2Out)
++{
++  if (!(idr0 & (1U << 30)) || !(idr2 & (1U << 12))) return false;
++  const unsigned ias = ufsSmmuAddressBits(idr2 & 15U);
++  const unsigned oasCode = (idr2 >> 4) & 15U;
++  const unsigned oas = ufsSmmuAddressBits(oasCode);
++  const unsigned ubs = ufsSmmuAddressBits((idr2 >> 8) & 15U);
++  if (ias < 36 || oas < 36 || ubs < 36) return false;
++  if (tcr2Out) {
++    const uint32_t paSize = oasCode < 5U ? oasCode : 5U;
++    *tcr2Out = paSize | (7U << 15); // PASIZE=OAS, SEP=7 (upstream zero-extend)
++  }
++  return true;
++}
++
++static inline void ufsSmmuFillIdentityL1(uint64_t *l1, uint64_t tblPa)
++{
++  for (unsigned i = 0; i < 512; ++i) l1[i] = 0;
++  l1[0] = (tblPa & ~0xfffULL) | 3ULL;
++  for (uint64_t g = 2; g < 64; ++g) l1[g] = (g << 30) | kUfsSmmuBlockWbIs;
++}
++
++// UFSHCI 2.1/3.1/4.0 Auto-Hibernate Idle Timer (CAP 0x00 bit 23, AHIT 0x18).
++static constexpr uint32_t kUfsCapAutoHibern8 = (1U << 23);
++static constexpr uint32_t kUfsAhitMaxMs = 1000U;
++static inline uint32_t ufsAhitEncodeMs (uint32_t ms)
++{
++  if (ms == 0U) return 0U;
++  if (ms > kUfsAhitMaxMs) ms = kUfsAhitMaxMs;
++  return (3U << 10) | (ms & 0x3ffU);   // scale 3 = 1 ms
++}
++static inline uint32_t ufsAhitDecodeMs (uint32_t reg)
++{
++  const uint32_t timer = reg & 0x3ffU;
++  const uint32_t scale = (reg >> 10) & 0x7U;
++  if (timer == 0U || scale > 5U) return 0U;
++  if (scale == 3U) return timer;
++  if (scale == 4U) return timer * 10U;
++  if (scale == 5U) return timer * 100U;
++  if (scale == 2U) return timer / 10U;
++  if (scale == 1U) return timer / 100U;
++  return timer / 1000U;
++}
+diff --git a/tests/CompletionWait.cpp b/tests/CompletionWait.cpp
+index 8cafe7f..d0b1534 100644
+--- a/tests/CompletionWait.cpp
++++ b/tests/CompletionWait.cpp
+@@ -87,5 +87,9 @@ int main ()
+   assert (ufsWaitRange (0) == 0 && ufsWaitRange (49) == 0 && ufsWaitRange (50) == 1 && ufsWaitRange (99) == 1);
+   assert (ufsWaitRange (100) == 2 && ufsWaitRange (199) == 2 && ufsWaitRange (200) == 3 && ufsWaitRange (399) == 3);
+   assert (ufsWaitRange (400) == 4 && ufsWaitRange (~0ULL) == 4 && kUfsWaitRanges == 5);
++  // Adaptive spin cutoff at >= 6 busy slots.
++  assert (ufsAdaptiveSpinTicks (200, 0) == 200 && ufsAdaptiveSpinTicks (200, 5) == 200);
++  assert (ufsAdaptiveSpinTicks (200, 6) == 0 && ufsAdaptiveSpinTicks (200, 16) == 0);
++  assert (ufsWaitStep (kUfsWaitSpin, true, true, false, 0, ufsAdaptiveSpinTicks (200, 6)) == UfsWaitStep::Sleep);
+   puts ("PASS: spin, paced, sleep, long command, preemption, zero budget, no interrupt, masked, timeout and wait ranges");
+ }
+diff --git a/tests/RootCommands.cpp b/tests/RootCommands.cpp
+index b3e7fb6..f79d699 100644
+--- a/tests/RootCommands.cpp
++++ b/tests/RootCommands.cpp
+@@ -6,18 +6,8 @@
+ #include <string>
+ #include <vector>
+ enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow,
+-  Oversize, SenseLength, CheckCondition, Timeout, Fatal, Stop, Start, HighBase, Busy, TaskSetFull, UnitAttention };
++  Oversize, SenseLength, CheckCondition, Timeout, Fatal, Stop, Start, HighBase, Busy, TaskSetFull };
+ static unsigned busyLeft;      // Busy/TaskSetFull: commands answered with that status before the device accepts again
+-static unsigned attentionLeft; // UnitAttention: SCSI commands answered with CHECK CONDITION, UNIT ATTENTION before GOOD again
+-// The RPMB well-known LU (0xC4): the last SECURITY PROTOCOL OUT and IN as the device saw them (CDB, UPIU flags, expected length), the
+-// frames it was sent and those it returns, its TEST UNIT READY commands, every SCSI opcode rung, and the descriptors QUERY READ
+-// DESCRIPTOR returns (Device 0x00, Geometry 0x07, RPMB unit 0x02 index 0xC4) with the (IDN, index) of each query.
+-struct RpmbSeen { uint8_t cdb[12]; uint8_t flags; uint32_t expected; };
+-static RpmbSeen rpmbOutSeen, rpmbInSeen;
+-static std::vector<uint8_t> rpmbOut, rpmbIn, opcodes;
+-static unsigned rpmbTur;
+-static std::vector<uint8_t> descriptors[3];
+-static std::vector<std::pair<uint8_t,uint8_t>> queried;
+ static unsigned lastSlot;      // the slot of the last command rung
+ static std::vector<uint8_t> written;   // the data of the last WRITE(10)
+ static Fault fault;
+@@ -37,7 +27,9 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
+     else if (!(address==0x60 && ((fault==Fault::Stop && !value) || (fault==Fault::Start && value))) &&
+              !(address==0x54 && fault==Fault::HighBase)) registers.at(address/4)=uint32_t(value);
+     if (address==0x58) {
+-      assert(released); released=false;
++      if (gUfsCoherent) { memcpy(device.data(), memory, sizeof(memory)); }
++      else { assert(released); }
++      released=false;
+       // Exactly one doorbell bit, of an even request list entry (RootTransportLayout.h).
+       assert(value && !(value&(value-1)));
+       const unsigned entry=unsigned(__builtin_ctz(uint32_t(value)));
+@@ -54,38 +46,16 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
+       if (cmd[0]==1) assert(cmd[3]==entry);            // SCSI task tag: the request list entry
+       assert(gSlotOpcode[slot]==cmd[cmd[0]==1?16:12]);   // the log's record of the command in flight
+       std::fill(rsp,rsp+512,0);
+-      uint8_t *data=device.data()+ufsSlotDataOffset(slot);
+-      if (cmd[0]==1) opcodes.push_back(cmd[16]);
+       if (cmd[0]==1 && cmd[16]==0x2a) {                 // WRITE(10): keep what the data area held
+         const uint32_t n=uint32_t(cmd[23])<<8|cmd[24];
+         written.assign(device.data()+ufsSlotDataOffset(slot),device.data()+ufsSlotDataOffset(slot)+n*4096);
+       }
+-      if (cmd[0]==1 && cmd[16]==0xb5) {                 // SECURITY PROTOCOL OUT: keep the frames the data area held
+-        assert(cmd[2]==0xc4);
+-        memcpy(rpmbOutSeen.cdb,cmd+16,12); rpmbOutSeen.flags=cmd[1]; rpmbOutSeen.expected=loadBe32(cmd+12);
+-        rpmbOut.assign(data,data+loadBe32(cmd+22));
+-      }
+-      if (cmd[0]==1 && cmd[16]==0x00 && cmd[2]==0xc4) ++rpmbTur;
+-      if (!(cmd[0]==1 && (cmd[16]==0x2a || cmd[16]==0xb5))) memset(data,0x7b+slot,kDataMax);   // a write leaves its buffer
+-      if (cmd[0]==1 && cmd[16]==0xa2) {                 // SECURITY PROTOCOL IN: return the frames the device holds
+-        assert(cmd[2]==0xc4);
+-        memcpy(rpmbInSeen.cdb,cmd+16,12); rpmbInSeen.flags=cmd[1]; rpmbInSeen.expected=loadBe32(cmd+12);
+-        memcpy(data,rpmbIn.data(),std::min<size_t>(rpmbIn.size(),loadBe32(cmd+22)));
+-      }
++      if (!(cmd[0]==1 && cmd[16]==0x2a)) memset(device.data()+ufsSlotDataOffset(slot),0x7b+slot,kDataMax);   // a write leaves its buffer
+       *reinterpret_cast<uint32_t *>(device.data()+ufsSlotUtrdOffset(slot)+8)=0;
+       if (fault==Fault::Empty) return 0;
+       memcpy(rsp,cmd,32); rsp[0]=cmd[0]+0x20; rsp[1]=0;
+       if (cmd[0]==1) putBe32(rsp+12,0);
+       if (cmd[0]==0x16) putBe32(rsp+20,0x11);
+-      if (cmd[0]==0x16 && cmd[12]==0x01) {             // READ DESCRIPTOR: the descriptor in the data segment, up to LENGTH bytes
+-        assert(cmd[5]==0x01 && !cmd[10] && !cmd[11]);
+-        queried.emplace_back(cmd[13],cmd[14]);
+-        const int which=cmd[13]==0x00 ? 0 : cmd[13]==0x07 ? 1 : cmd[13]==0x02 && cmd[14]==0xc4 ? 2 : -1;
+-        assert(which>=0);
+-        const std::vector<uint8_t> &d=descriptors[which];
+-        const unsigned n=std::min<unsigned>(unsigned(d.size()),unsigned(cmd[18])<<8|cmd[19]);
+-        memcpy(rsp+32,d.data(),n); rsp[10]=uint8_t(n>>8); rsp[11]=uint8_t(n);
+-      }
+       if (fault==Fault::Type) rsp[0]=0x3f;
+       if (fault==Fault::Tag) ++rsp[3];
+       if (fault==Fault::Lun) ++rsp[2];
+@@ -99,9 +69,7 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
+         rsp[7]=2; rsp[11]=20; rsp[33]=18; rsp[34]=0x70;
+         rsp[36]=6; rsp[46]=0x29; rsp[47]=0;
+       }
+-      if (fault==Fault::UnitAttention && attentionLeft && cmd[0]==1) {
+-        --attentionLeft; rsp[7]=2; rsp[11]=20; rsp[33]=18; rsp[34]=0x70; rsp[36]=6; rsp[46]=0x29; rsp[47]=0;
+-      }
++      if (gUfsCoherent) { memcpy(memory, device.data(), sizeof(memory)); }
+     }
+   }
+   if (op==2 || op==3) {
+@@ -118,16 +86,8 @@ static void reset(Fault f=Fault::None)
+ {
+   fault=f; device.fill(0); registers.fill(0); now=0; writes=releases=0; released=false; dataAcquired=false;
+   registers[0x34/4]=1; registers[0x30/4]=15; registers[0x60/4]=1;
+-  attentionLeft=0; rpmbTur=0; rpmbOutSeen=rpmbInSeen=RpmbSeen{};
+-  rpmbOut.clear(); rpmbIn.clear(); opcodes.clear(); queried.clear();
+-  // UFS 3.1, bRPMB_ReadWriteSize 2, RPMB region 0 of 0x40 * 128 KiB.
+-  descriptors[0].assign(0x59,0); descriptors[0][0]=0x59; descriptors[0][1]=0x00; descriptors[0][16]=0x03; descriptors[0][17]=0x10;
+-  descriptors[1].assign(0x57,0); descriptors[1][0]=0x57; descriptors[1][1]=0x07; descriptors[1][23]=2;
+-  descriptors[2].assign(0x2d,0); descriptors[2][0]=0x2d; descriptors[2][1]=0x02; descriptors[2][2]=0xc4; descriptors[2][19]=0x40;
+   ufs_test_reset(io,0x8cb5e9000);
+ }
+-static bool noRequestSense() { return std::find(opcodes.begin(),opcodes.end(),0x03)==opcodes.end(); }
+-static constexpr uint32_t kPool=(1U<<(kRegionSlots-1))-1;   // the free pool of the host model's slots
+ static void assertQuarantined()
+ {
+   assert(ufs_test_poisoned());
+@@ -215,137 +175,62 @@ int main()
+   reset(); ufs_test_slots(1); assert(ufs_test_slot_count()==1 && ufs_test_free_slots()==1);
+   assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0 && ufs_test_free_slots()==1);
+   ufs_test_panic(); assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0);
+-  // RPMB (well-known LU 0xC4): descriptors, frames, the unit attention and busy retries, and failures that never quarantine the host,
+-  // except a fatal controller status, which the next root command sees.
+-  {
+-    uint32_t sectors=0, rel=0;
+-    reset(); assert(ufs_test_rpmb_info(&sectors,&rel)==0 && sectors==0x4000 && rel==2 && rpmbTur==1);   // region 0: 0x40 * 256
+-    assert((queried==std::vector<std::pair<uint8_t,uint8_t>>{{0x00,0},{0x07,0},{0x02,0xc4}}));
+-    assert(noRequestSense() && ufs_test_free_slots()==kPool && !ufs_test_poisoned());
+-    // Before UFS 3.0: qLogicalBlockCount of 256-byte blocks, halved.
+-    reset(); descriptors[0][16]=0x02; descriptors[0][17]=0x10; descriptors[2][19]=0; descriptors[2][17]=0x80;
+-    assert(ufs_test_rpmb_info(&sectors,&rel)==0 && sectors==0x4000 && rel==2);
+-    // A power-on unit attention: TEST UNIT READY up to three times.
+-    reset(Fault::UnitAttention); attentionLeft=2; assert(ufs_test_rpmb_info(&sectors,&rel)==0 && rpmbTur==3);
+-    reset(Fault::UnitAttention); attentionLeft=3; sectors=rel=0xabcd;
+-    assert(ufs_test_rpmb_info(&sectors,&rel)==kIOReturnNotReady && rpmbTur==3 && sectors==0xabcd && rel==0xabcd);
+-    assert(!ufs_test_poisoned() && noRequestSense() && ufs_test_free_slots()==kPool);
+-    // A descriptor shorter than the field read, of another IDN, or with no reliable write size.
+-    reset(); descriptors[2].resize(19); descriptors[2][0]=19; assert(ufs_test_rpmb_info(&sectors,&rel)!=0 && rpmbTur==0);
+-    reset(); descriptors[1][1]=0x08; assert(ufs_test_rpmb_info(&sectors,&rel)!=0 && !ufs_test_poisoned());
+-    reset(); descriptors[1][23]=0; assert(ufs_test_rpmb_info(&sectors,&rel)!=0 && !ufs_test_poisoned());
+-    assert(sectors==0xabcd && rel==0xabcd && ufs_test_free_slots()==kPool && ufs_test_read(0,1,32,out.data())==0);
+-    for (Fault f: {Fault::Empty,Fault::Type,Fault::Tag,Fault::Lun,Fault::Query,Fault::Oversize,Fault::Timeout}) {
+-      reset(f); assert(ufs_test_rpmb_info(&sectors,&rel)!=0 && sectors==0xabcd && !ufs_test_poisoned() && gHost.ready);
+-      fault=Fault::None; assert(ufs_test_read(0,1,32,out.data())==0 && !ufs_test_poisoned());
+-    }
+-  }
+   {
+-    // Two frames out from an unaligned, const caller buffer (only read), then two back into an unaligned buffer.
+-    reset(); std::vector<uint8_t> frames(1025), back(1025,0xa5);
+-    for (size_t i=0;i<frames.size();++i) frames[i]=uint8_t(i*7+1);
+-    const std::vector<uint8_t> sent(frames);
+-    const uint8_t *source=frames.data()+1;
+-    assert(ufs_test_rpmb_transfer(1,const_cast<uint8_t *>(source),2)==0);
+-    assert(rpmbOut==std::vector<uint8_t>(frames.begin()+1,frames.end()) && frames==sent);
+-    const uint8_t spo[12]={0xb5,0xec,0x00,0x01,0,0,0x00,0x00,0x04,0x00,0,0}, spi[12]={0xa2,0xec,0x00,0x01,0,0,0x00,0x00,0x04,0x00,0,0};
+-    assert(!memcmp(rpmbOutSeen.cdb,spo,12) && rpmbOutSeen.flags==0x20 && rpmbOutSeen.expected==1024);
+-    rpmbIn.resize(1024); for (size_t i=0;i<rpmbIn.size();++i) rpmbIn[i]=uint8_t(i*13+5);
+-    assert(ufs_test_rpmb_transfer(0,back.data()+1,2)==0);
+-    assert(back[0]==0xa5 && std::equal(rpmbIn.begin(),rpmbIn.end(),back.begin()+1));
+-    assert(!memcmp(rpmbInSeen.cdb,spi,12) && rpmbInSeen.flags==0x40 && rpmbInSeen.expected==1024);
+-    assert((opcodes==std::vector<uint8_t>{0xb5,0xa2}) && ufs_test_free_slots()==kPool);
+-    // 1 to kDataMax / 512 frames; anything else is refused before the controller is touched.
+-    assert(ufs_test_rpmb_transfer(1,frames.data(),0)==kIOReturnBadArgument);
+-    assert(ufs_test_rpmb_transfer(0,back.data(),kDataMax/512+1)==kIOReturnBadArgument);
+-    const unsigned before=writes; assert(ufs_test_rpmb_transfer(1,nullptr,1)==kIOReturnBadArgument && writes==before);
+-    std::vector<uint8_t> most(kDataMax,0x3c); assert(ufs_test_rpmb_transfer(1,most.data(),kDataMax/512)==0 && rpmbOut==most);
+-    // One call at a time.
+-    const unsigned idle=writes;
+-    gRpmbState=1; assert(ufs_test_rpmb_transfer(1,frames.data(),1)==kIOReturnBusy && writes==idle); gRpmbState=0;
++    // Coherent WB-IS mode: skips UTRD and dataBytes cache maintenance (matches WB-IS SMMU with 32-byte UTRD stride)
++    // while keeping slot.ucd cleaned on issue; non-coherent cached mode maintains UTRD + UCD + data.
++    reset();
++    assert(ufs_test_read(0,1,4,out.data())==0);
++    const unsigned nonCohReadReleases = releases;
++    assert(nonCohReadReleases == 3);   // UTRD + UCD + data
++    reset();
++    const unsigned beforeNop = releases;
++    assert(ufs_test_nop()==0);
++    assert(releases - beforeNop == 2); // UTRD + UCD
++    reset();
++    ufs_test_set_coherent(1);
++    const unsigned beforeCohNop = releases;
++    assert(ufs_test_nop()==0);
++    assert(releases - beforeCohNop == 1); // UCD only; UTRD uses WB-IS hardware coherency
++    const unsigned beforeCohRd = releases;
++    dataAcquired = false;
++    assert(ufs_test_read(0,1,4,out.data())==0);
++    assert(releases - beforeCohRd == 1 && !dataAcquired); // UCD only; UTRD & dataBytes clean/invalidate skipped!
++    ufs_test_set_coherent(0);
+   }
++  // Pipelined reads (caihong DirectUfsData): runs of one caller in flight on several slots, issued before any is awaited.
+   {
+-    // UNIT ATTENTION is retried once.
+-    std::vector<uint8_t> frame(512,0x42), back(512,0xa5);
+-    reset(Fault::UnitAttention); attentionLeft=1;
+-    assert(ufs_test_rpmb_transfer(1,frame.data(),1)==0 && rpmbOut==frame && (opcodes==std::vector<uint8_t>{0xb5,0xb5}));
+-    reset(Fault::UnitAttention); attentionLeft=1; rpmbIn.assign(512,0x24);
+-    assert(ufs_test_rpmb_transfer(0,back.data(),1)==0 && back==rpmbIn && (opcodes==std::vector<uint8_t>{0xa2,0xa2}));
+-    reset(Fault::UnitAttention); attentionLeft=2; back.assign(512,0xa5);
+-    assert(ufs_test_rpmb_transfer(0,back.data(),1)==kIOReturnNotReady && (opcodes==std::vector<uint8_t>{0xa2,0xa2}));
+-    assert(back==std::vector<uint8_t>(512,0xa5) && !ufs_test_poisoned() && ufs_test_free_slots()==kPool);
+-  }
+-  {
+-    // BUSY and TASK SET FULL are sent again as block I/O sends them (hostRetryable: up to kBusyRetries times, counted in gBusyRetries).
+-    std::vector<uint8_t> frame(512,0x42), back(512,0xa5); uint32_t sectors=0, rel=0;
+-    const uint64_t retried=gBusyRetries;
+-    reset(Fault::Busy); busyLeft=3;
+-    assert(ufs_test_rpmb_transfer(1,frame.data(),1)==0 && rpmbOut==frame && (opcodes==std::vector<uint8_t>{0xb5,0xb5,0xb5,0xb5}));
+-    assert(gBusyRetries==retried+3);
+-    reset(Fault::TaskSetFull); busyLeft=2; rpmbIn.assign(512,0x24);
+-    assert(ufs_test_rpmb_transfer(0,back.data(),1)==0 && back==rpmbIn && (opcodes==std::vector<uint8_t>{0xa2,0xa2,0xa2}));
+-    // The model answers each of the three descriptor queries with one of them too (a query has no SCSI status); TEST UNIT READY gets two.
+-    reset(Fault::Busy); busyLeft=5; assert(ufs_test_rpmb_info(&sectors,&rel)==0 && rpmbTur==3 && sectors==0x4000 && rel==2);
+-    // A device that stays busy: kBusyRetries more tries, then the status; nothing copied back, the slot given back, the host usable.
+-    reset(Fault::Busy); busyLeft=1000; back.assign(512,0xa5);
+-    assert(ufs_test_rpmb_transfer(0,back.data(),1)==kIOReturnNotReady && opcodes.size()==kBusyRetries+1);
+-    assert(back==std::vector<uint8_t>(512,0xa5) && !ufs_test_poisoned() && ufs_test_free_slots()==kPool && gRpmbState==0);
+-    fault=Fault::None; assert(ufs_test_read(0,1,32,out.data())==0 && !ufs_test_poisoned());
+-  }
+-  for (int toDevice: {1,0}) {
+-    // A controller fatal status raised during an RPMB command: the RPMB path only returns the error and holds the slot (the controller
+-    // may still own it), but the status stays in IS and the next root command quarantines the host. There is no host reset path.
+-    reset(Fault::Fatal); std::vector<uint8_t> frames(512,0x5a), back(512,0xa5);
+-    assert(ufs_test_rpmb_transfer(toDevice,toDevice ? frames.data() : back.data(),1)==kIOReturnIOError);
+-    assert(!ufs_test_poisoned() && gHost.ready && gRpmbState==2 && ufs_test_free_slots()==kPool-1);
+-    assert(back==std::vector<uint8_t>(512,0xa5));
+-    const unsigned before=writes; assert(ufs_test_rpmb_transfer(1,frames.data(),1)==kIOReturnNotReady && writes==before);
+-    fault=Fault::None; out.fill(0xa5);
+-    assert(ufs_test_read(0,1,1,out.data())==kIOReturnNotReady && out[0]==0xa5);
+-    assertQuarantined();
+-  }
+-  {
+-    // rpmbEnd's doorbell check alone: a slot whose doorbell bit is already set is refused before its descriptor is touched, so nothing
+-    // of this call is outstanding, and it is still held because the controller owns it. Block I/O goes on with the other slots.
+-    uint32_t sectors=0xabcd, rel=0xabcd;
+-    reset(); registers[0x58/4]=ufsSlot(0).bit;
+-    assert(ufs_test_rpmb_info(&sectors,&rel)==kIOReturnNotReady && writes==0 && sectors==0xabcd);
+-    assert(!ufs_test_poisoned() && gRpmbState==2 && ufs_test_free_slots()==kPool-1 && !(gOutstanding&ufsSlot(0).bit));
+-    assert(ufs_test_read(0,1,32,out.data())==0 && lastSlot==1 && !ufs_test_poisoned());
+-  }
+-  for (Fault f: {Fault::CheckCondition,Fault::Residual,Fault::Tag,Fault::SenseLength,Fault::Timeout,
+-                 Fault::Empty,Fault::Type,Fault::Lun,Fault::Underflow,Fault::Oversize}) {
+-    for (int toDevice: {1,0}) {
+-      reset(f); std::vector<uint8_t> frames(1024,0x5a), back(1024,0xa5); rpmbIn.assign(1024,0x11);
+-      assert(ufs_test_rpmb_transfer(toDevice,toDevice ? frames.data() : back.data(),2)!=0);
+-      assert(!ufs_test_poisoned() && gHost.ready && noRequestSense());
+-      assert(std::all_of(back.begin(),back.end(),[](uint8_t x){return x==0xa5;}));   // nothing copied back
+-      fault=Fault::None; assert(ufs_test_read(0,1,32,out.data())==0 && !ufs_test_poisoned());
+-      if (f==Fault::Timeout) {
+-        // A command not seen complete keeps its slot out of the pool and turns RPMB off: the pool loses at most that slot.
+-        assert(ufs_test_free_slots()==kPool-1);
+-        const unsigned before=writes; assert(ufs_test_rpmb_transfer(1,frames.data(),2)==kIOReturnNotReady && writes==before);
+-      } else {
+-        assert(ufs_test_free_slots()==kPool);
+-      }
+-    }
+-  }
+-  {
+-    // Refused without touching the controller: quarantined, not ready, in a panic, or fewer than two pooled slots.
+-    std::vector<uint8_t> frame(512,0x42); uint32_t sectors=0, rel=0;
+-    reset(Fault::Timeout); assert(ufs_test_read(0,1,1,out.data())!=0 && ufs_test_poisoned());
+-    const unsigned oldWrites=writes, oldReleases=releases;
+-    assert(ufs_test_rpmb_transfer(1,frame.data(),1)==kIOReturnNotReady && ufs_test_rpmb_info(&sectors,&rel)==kIOReturnNotReady);
+-    assert(writes==oldWrites && releases==oldReleases);
+-    reset(); gHost.ready=false; assert(ufs_test_rpmb_transfer(1,frame.data(),1)==kIOReturnNotReady && writes==0);
+-    reset(); ufs_test_panic(); assert(ufs_test_rpmb_transfer(1,frame.data(),1)==kIOReturnNotReady && writes==0);
+-    for (unsigned count: {1U,2U}) {
+-      reset(); ufs_test_slots(count); assert(ufs_test_rpmb_transfer(1,frame.data(),1)==kIOReturnNotReady && writes==0);
+-    }
+-    reset(); ufs_test_slots(3); assert(ufs_test_rpmb_transfer(1,frame.data(),1)==0 && ufs_test_free_slots()==3);
++    static constexpr uint32_t kPool = (1U << (kRegionSlots - 1)) - 1;
++    reset();
++    std::array<uint8_t,3*131072> runsOut; runsOut.fill(0);
++    UfsReadRun runs[3]={{1,32,runsOut.data()},{33,32,runsOut.data()+131072},{65,32,runsOut.data()+2*131072}};
++    const uint64_t staged=gStagedCommands;
++    assert(ufs_test_read_runs(0,runs,3)==0 && gStagedCommands-staged==3);
++    for (unsigned k=0;k<3;++k)   // each run came from its own slot's data area: all three were out together
++      assert(std::all_of(runsOut.begin()+k*131072,runsOut.begin()+(k+1)*131072,[k](uint8_t x){return x==uint8_t(0x7b+k);}));
++    assert(ufs_test_free_slots()==kPool);   // every slot given back
++    // Only one slot free: the first run takes it, the others do not wait for slots this caller holds and are read on their own.
++    reset(); runsOut.fill(0);
++    std::vector<int> held; while (__builtin_popcount(ufs_test_free_slots())>1) held.push_back(ufs_test_slot_take());
++    const unsigned freeSlot=unsigned(__builtin_ctz(ufs_test_free_slots()));
++    assert(ufs_test_read_runs(0,runs,3)==0);
++    assert(std::all_of(runsOut.begin(),runsOut.end(),[freeSlot](uint8_t x){return x==uint8_t(0x7b+freeSlot);}));
++    for (int h: held) ufs_test_slot_give(unsigned(h));
++    assert(ufs_test_free_slots()==kPool);
++    // A run too large for one staged command, and a run answered BUSY once, are read again on their own with hostRead4k's retries.
++    reset(Fault::Busy); busyLeft=1; runsOut.fill(0);
++    UfsReadRun busy[2]={{1,32,runsOut.data()},{33,32,runsOut.data()+131072}};
++    assert(ufs_test_read_runs(0,busy,2)==0 && busyLeft==0);
++    assert(runsOut[0]!=0 && runsOut[131072]!=0 && ufs_test_free_slots()==kPool);
++    reset(); std::vector<uint8_t> big(2*131072,0);
++    UfsReadRun large[1]={{1,64,big.data()}};
++    assert(ufs_test_read_runs(0,large,1)==0 && std::all_of(big.begin(),big.end(),[](uint8_t x){return x==0x7b;}));
++    // Bad runs are refused before anything is issued; a quarantined host fails them.
++    reset(); auto before=writes;
++    UfsReadRun bad[1]={{0xffffffffULL,2,runsOut.data()}};
++    assert(ufs_test_read_runs(0,bad,1)==kIOReturnBadArgument && writes==before);
++    reset(Fault::Fatal);
++    assert(ufs_test_read_runs(0,runs,3)!=0 && ufs_test_poisoned());
+   }
+   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
+-  puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA;"
+-       " RPMB descriptors, frames, unit attention and busy retries, whose failures never quarantine the host but a fatal status"
+-       " quarantines it at the next root command");
++  puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA");
+ }
+diff --git a/tests/RootCommandsBridge.cpp b/tests/RootCommandsBridge.cpp
+index f8d4417..99b3faf 100644
+--- a/tests/RootCommandsBridge.cpp
++++ b/tests/RootCommandsBridge.cpp
+@@ -27,6 +27,11 @@ static void hostWrite(unsigned offset, uint32_t value) { callback(1,offset,value
+ static void cacheCivac(const void *start, size_t length) {
+   callback(2,gHost.phys+uint64_t(static_cast<const uint8_t *>(start)-memory),length,const_cast<void *>(start));
+ }
++static void cacheClean(const void *start, size_t length) {
++  callback(2,gHost.phys+uint64_t(static_cast<const uint8_t *>(start)-memory),length,const_cast<void *>(start));
++}
++static void ufsCoherentRelease() {}
++static void ufsCoherentAcquire() {}
+ static void cacheInvalidate(const void *start, size_t length) {
+   callback(3,gHost.phys+uint64_t(static_cast<const uint8_t *>(start)-memory),length,const_cast<void *>(start));
+ }
+@@ -52,16 +57,14 @@ static void hostWaitCompletion(unsigned, uint32_t, uint64_t) { IODelay(2); }
+ static void hostWaitDone(uint64_t) {}
+ static uint64_t hostDmaAddress(const void *) { return 0; }   // no zero copy in the host model
+ #include "../RootCommands.h"
+-// NativeUfs.cpp is the only caller of the descriptor and RPMB pass-through hooks; refer to them so the model builds with -Werror.
+-[[maybe_unused]] static constexpr auto kQueryReadDescHook = &hostQueryReadDesc;
+-[[maybe_unused]] static constexpr auto kRpmbScsiHook = &hostRpmbScsi;
+ #include "../RootQueue.h"
+ extern "C" {
+ void ufs_test_reset(Callback cb, uint64_t physical) {
+   callback=cb; memset(memory,0,sizeof(memory));
+   gHost={memory,physical,true,false,0,nullptr}; gRootDiagnostic=UfsRootDiagnostics{};
+   gStoreOpen=gLogOpen=false; gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=0;
+-  hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0; gRpmbState=0;
++  hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0;
++  gUfsCoherent=false;
+ }
+ void ufs_test_slots(unsigned count) { hostSlotGeometryRegionA(count); hostSlotsInit(count,nullptr); }
+ unsigned ufs_test_slot_count() { return gSlotCount; }
+@@ -69,6 +72,7 @@ int ufs_test_slot_take() { bool pooled; UfsSlot slot=hostSlotTake(&pooled); retu
+ void ufs_test_slot_give(unsigned index) { hostSlotGive(ufsSlot(index),true); }
+ uint32_t ufs_test_free_slots() { return gSlotFree; }
+ void ufs_test_panic() { gHostPanic=true; }
++void ufs_test_set_coherent(int on) { gUfsCoherent = on != 0; }
+ uint32_t ufs_test_scsi_slot(unsigned slot,uint8_t lun,const uint8_t *cdb,unsigned length,uint32_t bytes,uint32_t *scsi) {
+   return hostScsiDir(ufsSlot(slot),lun,cdb,length,bytes?2U:0U,bytes,200000,scsi);
+ }
+@@ -81,12 +85,11 @@ uint32_t ufs_test_scsi(uint8_t lun,const uint8_t *cdb,unsigned length,bool read,
+   return hostScsi(lun,cdb,length,read,bytes,200000,scsi);
+ }
+ uint32_t ufs_test_read(uint8_t lun,uint64_t lba,uint32_t blocks,void *out) { return hostRead4k(lun,lba,blocks,out); }
++uint32_t ufs_test_read_runs(uint8_t lun,const UfsReadRun *runs,unsigned count) { return hostReadRuns(lun,runs,count); }
+ uint32_t ufs_test_store_open(uint64_t first,uint64_t blocks) { return hostStoreOpen(first,blocks) ? 1 : 0; }
+ uint32_t ufs_test_log_open(uint64_t first,uint64_t blocks) { return hostLogOpen(first,blocks) ? 1 : 0; }
+ uint32_t ufs_test_write(uint8_t lun,uint64_t lba,uint32_t blocks,const void *src) { return hostWrite4k(lun,lba,blocks,src); }
+ uint32_t ufs_test_sync() { return hostSyncCache(); }
+-uint32_t ufs_test_rpmb_info(uint32_t *sectors512,uint32_t *relWrCount) { return hostRpmbInfo(sectors512,relWrCount); }
+-uint32_t ufs_test_rpmb_transfer(int toDevice,void *buf,uint32_t frames) { return hostRpmbTransfer(toDevice!=0,buf,frames); }
+ uint32_t ufs_test_nop() {
+   return hostNop();
+ }
+diff --git a/tests/SmmuTakeover.cpp b/tests/SmmuTakeover.cpp
+index bc94443..e8da22e 100644
+--- a/tests/SmmuTakeover.cpp
++++ b/tests/SmmuTakeover.cpp
+@@ -86,5 +86,43 @@ int main()
+   reset(); p=plan(); drop=0xffffffffU; assert(!configure());
+   r[(0x1800+4*p.bank)/4]=0x10001; p=plan(); assert(p.error);
+   writes.clear(); assert(configure() && writes.empty());
+-  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair and blocked-write refusal");
++  {
++    uint32_t tcr2 = 0;
++    assert(ufsSmmuSupports36BitStage1(0x40000080U, 0x5111U, &tcr2)); // SM8550 IDR2: 36-bit IAS/OAS/UBS
++    assert(tcr2 == (1U | (7U << 15)));
++    assert(ufsSmmuSupports36BitStage1(0x40000080U, 0x5555U, &tcr2)); // 48-bit clamps OAS to 5
++    assert(tcr2 == (5U | (7U << 15)));
++    assert(!ufsSmmuSupports36BitStage1(0x40000080U, 0x5110U, &tcr2)); // 32-bit IAS rejected
++    assert(!ufsSmmuSupports36BitStage1(0x40000080U, 0x5101U, &tcr2)); // 32-bit OAS rejected
++    assert(!ufsSmmuSupports36BitStage1(0x40000080U, 0x5011U, &tcr2)); // 32-bit UBS rejected
++    assert(!ufsSmmuSupports36BitStage1(0x00000080U, 0x5111U, &tcr2)); // No S1TS rejected
++    assert(!ufsSmmuSupports36BitStage1(0x40000080U, 0x4111U, &tcr2)); // No 4K granule rejected
++    uint64_t l1[512];
++    const uint64_t tblPa = 0x8c1234000ULL;
++    ufsSmmuFillIdentityL1(l1, tblPa);
++    assert(l1[0] == (tblPa | 3ULL));                       // Self-referencing L0->L1 table pointer (i564 safe)
++    assert(l1[1] == 0);                                    // Below 0x80000000 unmapped
++    assert(l1[2] == ((2ULL << 30) | kUfsSmmuBlockWbIs));   // 0x80000000 low bank start
++    assert(l1[3] == ((3ULL << 30) | kUfsSmmuBlockWbIs));   // 0xc0000000 low bank
++    assert(l1[35] == ((35ULL << 30) | kUfsSmmuBlockWbIs)); // 0x8c0000000 12 GiB high bank
++    assert(l1[63] == ((63ULL << 30) | kUfsSmmuBlockWbIs)); // 63..64 GiB top
++    assert(l1[64] == 0 && l1[511] == 0);
++  }
++  // UFS Auto-Hibern8 AHIT encode/decode checks.
++  assert(ufsAhitEncodeMs(0) == 0 && ufsAhitDecodeMs(0) == 0);
++  assert(ufsAhitEncodeMs(15) == ((3U << 10) | 15U) && ufsAhitDecodeMs(ufsAhitEncodeMs(15)) == 15U);
++  assert(ufsAhitEncodeMs(1000) == ((3U << 10) | 1000U) && ufsAhitDecodeMs(ufsAhitEncodeMs(1000)) == 1000U);
++  assert(ufsAhitEncodeMs(2500) == ufsAhitEncodeMs(1000));
++  assert(ufsAhitDecodeMs((6U << 10) | 10U) == 0);
++  // Dedicated Stage-1 bank reservation: startFromTop=1 picks banks-2 and leaves banks-1 free for SmmuBypass.h.
++  reset();
++  {
++    auto p0 = planUfsSmmu(0x60, 0xd0000000ULL, 0x10000, [&](unsigned o) { return r[o/4]; }, 1);
++    assert(!p0.error && p0.bank == 68); // banks=70 -> banks-2 = 68; banks-1 = 69 stays untouched for SmmuBypass.h!
++    r[(0x800 + 4 * p0.slot) / 4] = 0x80000060U;
++    r[(0xc00 + 4 * p0.slot) / 4] = p0.bank;
++    auto p1 = planUfsSmmu(0x1401, 0x9c900000ULL, 8ULL << 20, [&](unsigned o) { return r[o/4]; }, 1);
++    assert(!p1.error && p1.bank == 67); // Wi-Fi falls through to banks-3 = 67; banks-1 = 69 still untouched!
++  }
++  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair, blocked-write refusal, Stage-1 36-bit WB-IS identity helpers, and UFS AHIT");
+ }

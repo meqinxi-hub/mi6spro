@@ -93,18 +93,14 @@ mi6spro/
 │   ├── unixnu.toml                            # 静默快启配置文件（timeout=1, 无刷屏, audio=4, dyld-align16k=1, sshd）
 │   └── com.mi6spro.maxvnodes.plist            # 开机把 kern.maxvnodes 提到 98304
 ├── docs/
+│   ├── COMPONENT_VERSIONS.md                  # 当前实机安装包的组件版本与补丁应用顺序
 │   ├── BUILD_GUIDE.md                         # 从零编译与打包指南
 │   └── FLASH_AND_RECOVERY.md                  # 刷机测试、OTA 升级恢复与回退指南
 ├── patches/
-│   ├── ShengUfs/
-│   │   └── 0001-rootlayout-use-macos-partition.patch
-│   ├── UniXNU/
-│   │   ├── 0001-xnu-16gb-bootstrap-capacity.patch
-│   │   ├── 0002-xnu-fmacro-prefix-map.patch
-│   │   ├── 0003-xnu-armv8-crypto-isar0.patch
-│   │   └── 0004-macos-perf-strip-dev-overhead.patch
-│   ├── UniXNU-sheng/
-│   │   └── 0001-bootreset-clear-bootloader-on-clean-restart.patch
+│   ├── ShengUfs/                              # 0001 macos 分区、0002 PR #18（AH8+流水读+RPMB）
+│   ├── UniXNU/                                # 0001–0006（含上游 PR #366/#372/#373）
+│   ├── Ath12kWifi/ ArmCpu/ GopFramebuffer/ RamBlock/   # 上游 PR #20 / #10+#11 / #16 / #7 的移植补丁
+│   ├── UniXNU-sheng/                          # 0001 重启修复、0002 PR #183 移植、0003 board.toml
 │   └── kShimC4sheng-3OS/
 │       └── 0001-make-boot-label-macos.patch
 └── scripts/

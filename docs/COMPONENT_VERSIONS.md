@@ -1,0 +1,51 @@
+# 当前实机在用安装包（v9-align16k）组件清单与补丁应用顺序
+
+基线：`zus12873/unixnu-huanmeng` 的 `huanmeng/main`（2026-12-12 同步），在其上叠加以下补丁。
+补丁均以 `git apply` 方式应用到对应仓库/子模块的**基线提交**之上。
+
+## 1. 内核与驱动（按仓库）
+
+| 仓库 / 子模块 | 基线提交 | 补丁（本仓库 `patches/`） | 作用 |
+| :--- | :--- | :--- | :--- |
+| `UniXNU` | `huanmeng/main` `77b6ba9` | `UniXNU/0001`–`0004` | 16GB bootstrap 表、`-fmacro-prefix-map`、ARMv8 加密 ISAR0 探测、上游 PR #366（去 DEVELOPMENT 跟踪/UBSan） |
+| `UniXNU` | 同上 | `UniXNU/0005`、`0006` | 上游 PR #372（`NOTE_WL` bit9 workloop 探测）、PR #373（`FD_CLOFORK`/`F_DUPFD_CLOFORK`/`fchflagsat`/`fsctlat`） |
+| `UniXNU-sheng` | `huanmeng/main` `25d8b33` | `UniXNU-sheng/0001` | 正常重启清 PMIC bootloader 标志（重启回双系统菜单） |
+| `UniXNU-sheng` | 同上 | `UniXNU-sheng/0002` | 上游 PR #183 移植：熄屏 Standby、面板偏压冷断电、硬件 DPU VBlank、PSCI 深睡、Wave B1 亮屏节能、WCN7850 ASPM L1、MHI M3、10 个运行时 `sysctl`、触摸唤醒钩子 `sheng_touch_post_display_wake`（**保持上游 R12 温控；不要带入 `gpu-bundle-system=1`**，否则 `/Library/GPUBundles` 被盖空、WindowServer 无 Metal 设备） |
+| `UniXNU-sheng` | 同上 | `UniXNU-sheng/0003` | `board.toml` 中 `fingerprint=false`（本机无指纹运行时） |
+| `ShengUfs` | `da1a072` | `ShengUfs/0001`、`0002` | 挂载 `macos` 分区；上游 PR #18（Auto-Hibern8、4 槽位流水读）+ RPMB 传输钩子 |
+| `Ath12kWifi` | `9f32a5e` | `Ath12kWifi/0001` | 上游 PR #20：排队式 MHI M3（注意必须基于 `9f32a5e`，直接用 PR 分支会缺 `nw_wifi_country_get`） |
+| `ArmCpu` | `d5d84eb` | `ArmCpu/0001` | 上游 PR #10 + #11：熄屏调试器会合预唤醒、PSCI `CPU_SUSPEND` 深睡 |
+| `GopFramebuffer` | `530edd8` | `GopFramebuffer/0001` | 上游 PR #16：硬件 DPU VBlank IRQ、`retireSwap` 失败路径修复 |
+| `RamBlock` | `00a6e5d` | `RamBlock/0001` | 上游 PR #7：4 MiB / 1024 段传输上限、多暂存区流水读 |
+| `QcaBluetooth` | 固定到 `745fa87` | — | 与 PR #183 的 `qbt_set_wifi_coex` 符号配套 |
+| `ShengHidInput` / `ShengNovatekTouch` | 保持 `06d783c` / `c5987b8` | — | 勿升级，否则缺 `native_hid_pen_*` 等符号、触摸笔链接失败 |
+| `kShimC4sheng-3OS` | — | `kShimC4sheng-3OS/0001` | 双系统菜单第二项显示 `macOS` |
+
+> 链接期坑：把 PR #183 直接 merge 到 `huanmeng/main` 会冲突几十个文件，改为逐文件取 PR 版本 + 保留本地 `BootReset.c`/`TouchProbe.cpp`/`BootWatchdogPolicy.c` 的方式（即 `UniXNU-sheng/0002`）。
+
+## 2. 图形驱动 NativeAdrenoMetal
+
+- 源码：`UniXNU/NativeMetal` `main` `aaaa1f9b`（上游 PR #73，含 A740 1x SYSMEM 默认路由），无本地补丁。
+- 构建：`UniXNU/scripts/build-native-metal-plugin.py --source <NativeMetal> --os-root <含桌面框架 *.metallib 的目录>`，
+  其中 `--os-root` 可由平板上 `SkyLight/QuartzCore/WebKit/…` 等 21 个框架目录里的 `*.metallib` 打包拉取，用于离线预编译 308 条 `.nmir3` 着色器缓存（`air_cache_entries=308`）。
+- 打入 `gpuaddon` 后需把新 bundle 的 CDHash 写入 `trustcache`（`scripts/patch_trustcache.py`）。
+
+## 3. 用户态（gpuaddon）新增组件（来自 v9）
+
+`Xiaomi Pen.app` + `unixnu-focus-pen`、`sheng-power-bridge`、`sheng-session-restorer`、`unixnu-corefp-helper`、
+`libunixnu_airdrop_compat.dylib` / `libunixnu_ids_compat.dylib` / `libunixnu_music_bridge.dylib`、
+`com.apple.airplay.plist` / `com.apple.coremedia.plist`（AirPlay 走软编码）、`ShengAudio.driver`。
+打包时用 `scripts/merge_gpuaddon_extras.py` 剔除旧 m2v `ShaderCache` 的 plist，并合并 trustcache。
+
+## 4. 启动配置与设备树
+
+- `configs/unixnu.toml`：含 `dyld-align16k=1`、`enable-jobs=com.openssh.sshd`、`acm_fastsim=1`、`awdl=1`、`platform-sleep=1`、`vsync-fixed=1`、`audio=4`；**不含** `debug=0x14e`。
+- ADT：`scripts/patch_adt.py` 只注入 `insecure_hpr=1` 与芯片名；**不要**写入 `SupportsSiriKey`（会让 `hiservices-xpcservice` 连崩限流）。
+- 运行时：`configs/com.mi6spro.maxvnodes.plist`（`kern.maxvnodes=98304`）。
+
+## 5. 打包流程要点（避免整包开不了机）
+
+1. 内核：`patch_kernel_vroot_uuid.py`（带上设备现有 `VROOTKEY` 与 Data 卷 UUID）→ `seal-source-crypto-kernel.py`（`UNIXNU_XNU_ARCH=arm64e`）。
+2. 复制上一版已验证的 FAT 镜像，仅替换变化的文件（`kernel.macho`、`.crypto-hmac.json`、`gpuaddon`、`trustcache`、`adt`、`unixnu.toml`）。
+3. `ramdisk.encode` → 重写 boot 头 → `make_boot.py` 合成双系统镜像。
+4. 先刷 `boot_a`（双系统）与 `boot_b`（单系统备用），保留上一版与原厂 `boot_a` 备份以便回滚。
