@@ -1,0 +1,2971 @@
+diff --git a/package/BluetoothCoexSleep.h b/package/BluetoothCoexSleep.h
+new file mode 100644
+index 0000000..984384c
+--- /dev/null
++++ b/package/BluetoothCoexSleep.h
+@@ -0,0 +1,265 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Clean-room 2.4 GHz Wi-Fi / AWDL channel-6 coexistence policy and platform sleep/wake recovery state machine for sheng's WCN7850
++ * UART14 Bluetooth integration (BluetoothProbe.cpp). Freestanding C11/C++17 header: zero floating-point, zero dynamic allocation and zero
++ * standard-library header dependencies beyond <stddef.h> and <stdint.h> (-ffreestanding -mgeneral-regs-only safe). */
++#ifndef SHENG_BLUETOOTH_COEX_SLEEP_H
++#define SHENG_BLUETOOTH_COEX_SLEEP_H
++#include <stddef.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define SHENG_BT_COEX_AUTO (-1)
++#define SHENG_BT_COEX_OFF 0
++#define SHENG_BT_COEX_ON 1
++
++#define SHENG_BT_COEX_HOLD_NS 3000000000ULL         /* 3.0 s release hysteresis prevents AWDL ch-6 hop thrashing */
++#define SHENG_BT_WAKE_CLOSE_GRACE_NS 2000000000ULL  /* 2.0 s post-wake teardown grace while bluetoothd thaws */
++#define SHENG_BT_WIFI_STA_AUTH_MIN 4u               /* NW_STA_AUTH (4) .. NW_STA_UP (6) in nw_abi.h */
++#define SHENG_BT_DIAG_TEXT 256u
++
++typedef struct {
++    int32_t mode;                   /* SHENG_BT_COEX_AUTO (-1), OFF (0), ON (1) */
++    uint32_t active;                /* effective coexistence state pushed to qbt_set_wifi_coex */
++    uint32_t awdl_active;           /* last observed AWDL 2.4 GHz social channel-6 state */
++    uint32_t wifi_2g_active;        /* last observed associated 2.4 GHz infrastructure Wi-Fi state */
++    uint32_t wifi_freq_mhz;         /* last sampled station frequency (MHz, 0 when unassociated) */
++    uint64_t hold_ns;
++    uint64_t hold_until_ns;         /* release deadline while holding active after burst clears */
++    uint64_t activations;
++    uint64_t deactivations;
++    uint64_t awdl_triggers;
++    uint64_t wifi_2g_triggers;
++} ShengBtCoexPolicy;
++
++typedef struct {
++    uint32_t asleep;
++    uint64_t sleeps;
++    uint64_t wakes;
++    uint64_t quiesced;
++    uint64_t quiesce_busy;
++    uint64_t wake_resumes;
++    uint64_t close_grace_extensions;
++} ShengBtSleepPolicy;
++
++typedef struct {
++    int32_t mode;
++    uint32_t active;
++    uint32_t awdl_active;
++    uint32_t wifi_2g_active;
++    uint32_t wifi_freq_mhz;
++    uint64_t activations;
++    uint64_t deactivations;
++    uint64_t coex_clamps;
++    uint64_t coex_restores;
++    uint32_t asleep;
++    uint64_t sleeps;
++    uint64_t wakes;
++    uint64_t quiesced;
++    uint64_t quiesce_busy;
++    uint64_t wake_resumes;
++    uint64_t close_grace_extensions;
++} ShengBtCoexSleepSnapshot;
++
++static inline int sheng_bt_valid_coex_mode(int mode)
++{
++    return mode >= SHENG_BT_COEX_AUTO && mode <= SHENG_BT_COEX_ON;
++}
++
++static inline int sheng_bt_is_wifi_2g_mhz(uint32_t freq_mhz)
++{
++    return freq_mhz >= 2412u && freq_mhz <= 2484u;
++}
++
++static inline void sheng_bt_coex_init(ShengBtCoexPolicy *p, int mode, uint64_t hold_ns)
++{
++    if (!p) return;
++    *p = (ShengBtCoexPolicy){0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
++    p->mode = sheng_bt_valid_coex_mode(mode) ? mode : SHENG_BT_COEX_AUTO;
++    p->hold_ns = hold_ns;
++}
++
++static inline int sheng_bt_coex_set_mode(ShengBtCoexPolicy *p, int mode)
++{
++    if (!p || !sheng_bt_valid_coex_mode(mode)) return -1;
++    p->mode = mode;
++    if (mode != SHENG_BT_COEX_AUTO) p->hold_until_ns = 0;
++    return 0;
++}
++
++static inline int sheng_bt_coex_evaluate(ShengBtCoexPolicy *p, int awdl_ch6, uint32_t wifi_sta_state,
++                                         uint32_t wifi_freq_mhz, uint64_t now_ns, int *out_changed)
++{
++    if (out_changed) *out_changed = 0;
++    if (!p) return 0;
++
++    const uint32_t awdl = awdl_ch6 ? 1u : 0u;
++    const uint32_t associated = wifi_sta_state >= SHENG_BT_WIFI_STA_AUTH_MIN;
++    const uint32_t freq = associated ? wifi_freq_mhz : 0u;
++    const uint32_t wifi2g = (associated && sheng_bt_is_wifi_2g_mhz(freq)) ? 1u : 0u;
++
++    p->awdl_active = awdl;
++    p->wifi_2g_active = wifi2g;
++    p->wifi_freq_mhz = freq;
++
++    uint32_t want = 0u;
++    if (p->mode == SHENG_BT_COEX_OFF) {
++        want = 0u;
++        p->hold_until_ns = 0u;
++    } else if (p->mode == SHENG_BT_COEX_ON) {
++        want = 1u;
++        p->hold_until_ns = 0u;
++    } else {
++        if (awdl || wifi2g) {
++            want = 1u;
++            p->hold_until_ns = (UINT64_MAX - now_ns > p->hold_ns) ? (now_ns + p->hold_ns) : UINT64_MAX;
++        } else if (p->active && p->hold_until_ns > now_ns) {
++            want = 1u;
++        } else {
++            want = 0u;
++            p->hold_until_ns = 0u;
++        }
++    }
++
++    if (want != p->active) {
++        p->active = want;
++        if (want) {
++            ++p->activations;
++            if (awdl) ++p->awdl_triggers;
++            if (wifi2g) ++p->wifi_2g_triggers;
++        } else {
++            ++p->deactivations;
++        }
++        if (out_changed) *out_changed = 1;
++    }
++    return (int)p->active;
++}
++
++static inline uint64_t sheng_bt_coex_next_deadline(const ShengBtCoexPolicy *p)
++{
++    if (!p) return UINT64_MAX;
++    if (p->mode == SHENG_BT_COEX_AUTO && p->active && !p->awdl_active && !p->wifi_2g_active && p->hold_until_ns != 0u) {
++        return p->hold_until_ns;
++    }
++    return UINT64_MAX;
++}
++
++static inline void sheng_bt_sleep_init(ShengBtSleepPolicy *s)
++{
++    if (!s) return;
++    *s = (ShengBtSleepPolicy){0, 0, 0, 0, 0, 0, 0};
++}
++
++/* Returns 1 if the worker should actively call clockVote(false) to quiesce UART14 DMA before platform sleep. */
++static inline int sheng_bt_sleep_enter_worker(ShengBtSleepPolicy *s, int powered, int initializing, int already_gated)
++{
++    if (!s) return 0;
++    if (!s->asleep) {
++        s->asleep = 1u;
++        ++s->sleeps;
++    }
++    if (!powered || initializing) return 0;
++    if (already_gated) {
++        ++s->quiesced;
++        return 0;
++    }
++    return 1;
++}
++
++static inline void sheng_bt_sleep_record_quiesce(ShengBtSleepPolicy *s, int rc)
++{
++    if (!s) return;
++    if (rc == 0) ++s->quiesced;
++    else ++s->quiesce_busy;
++}
++
++/* Returns 1 if the worker should proactively resume the UART14 clock and synthesize a missed GPIO 79 RX-wake check on wake. */
++static inline int sheng_bt_sleep_exit_worker(ShengBtSleepPolicy *s, int powered, int gated, uint64_t now_ns,
++                                             uint64_t *io_close_at, uint64_t *out_health_ns)
++{
++    if (!s) return 0;
++    if (s->asleep) {
++        s->asleep = 0u;
++        ++s->wakes;
++    }
++    if (out_health_ns) {
++        *out_health_ns = (UINT64_MAX - now_ns > 1000000000ULL) ? (now_ns + 1000000000ULL) : UINT64_MAX;
++    }
++    if (io_close_at && *io_close_at != 0u) {
++        const uint64_t grace = (UINT64_MAX - now_ns > SHENG_BT_WAKE_CLOSE_GRACE_NS)
++                             ? (now_ns + SHENG_BT_WAKE_CLOSE_GRACE_NS) : UINT64_MAX;
++        if (*io_close_at < grace) {
++            *io_close_at = grace;
++            ++s->close_grace_extensions;
++        }
++    }
++    if (powered && gated) {
++        ++s->wake_resumes;
++        return 1;
++    }
++    return 0;
++}
++
++static inline void sheng_bt_diag_puts(char *out, size_t limit, size_t *at, const char *s)
++{
++    while (*s && *at < limit) out[(*at)++] = *s++;
++}
++
++static inline void sheng_bt_diag_putu64(char *out, size_t limit, size_t *at, uint64_t v)
++{
++    char digits[24];
++    unsigned n = 0;
++    do {
++        digits[n++] = (char)('0' + (unsigned)(v % 10ULL));
++        v /= 10ULL;
++    } while (v != 0ULL);
++    while (n > 0u && *at < limit) out[(*at)++] = digits[--n];
++}
++
++static inline size_t sheng_bt_coex_sleep_diag_text(const ShengBtCoexSleepSnapshot *snap, char *out, size_t capacity)
++{
++    if (!out || capacity == 0u || !snap) return 0u;
++    const size_t limit = capacity - 1u;
++    size_t at = 0u;
++    const char *mode_str = snap->mode == SHENG_BT_COEX_OFF ? "off" : snap->mode == SHENG_BT_COEX_ON ? "on" : "auto";
++    sheng_bt_diag_puts(out, limit, &at, "coex=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->active);
++    sheng_bt_diag_puts(out, limit, &at, " mode=");
++    sheng_bt_diag_puts(out, limit, &at, mode_str);
++    sheng_bt_diag_puts(out, limit, &at, " awdl=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->awdl_active);
++    sheng_bt_diag_puts(out, limit, &at, " wifi2g=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->wifi_2g_active);
++    sheng_bt_diag_puts(out, limit, &at, " freq=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->wifi_freq_mhz);
++    sheng_bt_diag_puts(out, limit, &at, " on=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->activations);
++    sheng_bt_diag_puts(out, limit, &at, " off=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->deactivations);
++    sheng_bt_diag_puts(out, limit, &at, " clamps=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->coex_clamps);
++    sheng_bt_diag_puts(out, limit, &at, " restores=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->coex_restores);
++    sheng_bt_diag_puts(out, limit, &at, " asleep=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->asleep);
++    sheng_bt_diag_puts(out, limit, &at, " sleeps=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->sleeps);
++    sheng_bt_diag_puts(out, limit, &at, " wakes=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->wakes);
++    sheng_bt_diag_puts(out, limit, &at, " quiesced=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->quiesced);
++    sheng_bt_diag_puts(out, limit, &at, " busy=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->quiesce_busy);
++    sheng_bt_diag_puts(out, limit, &at, " resumes=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->wake_resumes);
++    sheng_bt_diag_puts(out, limit, &at, " grace=");
++    sheng_bt_diag_putu64(out, limit, &at, snap->close_grace_extensions);
++    out[at] = '\0';
++    return at;
++}
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/package/BluetoothProbe.cpp b/package/BluetoothProbe.cpp
+index d9a5c6b..67973f9 100644
+--- a/package/BluetoothProbe.cpp
++++ b/package/BluetoothProbe.cpp
+@@ -1,7 +1,7 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ #include <IOKit/IOLib.h>
+-#include <IOKit/IOService.h>
+ #include <IOKit/IOMessage.h>
++#include <IOKit/IOService.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+ #include <IOKit/pwr_mgt/RootDomain.h>
+@@ -24,6 +24,10 @@
+ #include "WcnPower.h"
+ #include "BluetoothFirmware.h"
+ #include "BluetoothHciTrace.h"
++#include "BluetoothCoexSleep.h"
++#include "nw_abi.h"
++
++extern "C" void nw_wifi_status_get(struct nw_wifi_status *) __attribute__((weak_import));
+ 
+ extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
+ extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
+@@ -74,6 +78,12 @@ struct Bluetooth {
+     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
+     bool sleep_quiesced,sleep_gated_by_us;
+     uint8_t loop_rx[16];unsigned loop_length;
++    volatile int32_t awdl_ch6,coex_mode_req;
++    volatile uint32_t sleep_want,sleep_ack,coex_ready;
++    volatile uint64_t coex_clamps,coex_restores;
++    ShengBtCoexPolicy coex;
++    ShengBtSleepPolicy sleep_pol;
++    IONotifier *sleep_notifier;
+ } bt;
+ constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
+ constexpr uint32_t kBtEnableCfg=(7u<<6)|(1u<<9); // bt-en-pins: 16 mA, no bias, output
+@@ -443,46 +453,34 @@ void powerResult(bool enabled,int error) {
+     printf("[bluetooth] power=%u result=%d baud=%u\n",enabled,error,info.baud);
+     if(error && bt.geni.error)printf("[bluetooth uart] error=%d irq=%x/%x/%x/%x\n",bt.geni.error,bt.geni.fault_irq[0],bt.geni.fault_irq[1],bt.geni.fault_irq[2],bt.geni.fault_irq[3]);
+ }
+-void sleepQuiesceOnWorker() {
+-    if (!bt.sleep_quiesced) {
+-        if (bt.powered) {
+-            if (!bt.gated) {
+-                int ce = clockVote(nullptr, false);
+-                if (ce == 0) {
+-                    bt.sleep_gated_by_us = true;
+-                } else {
+-                    // Fallback if IBS clockVote raced with active traffic: force UART14 DMA quiesce before platform sleep.
+-                    if (bt.geni.state == QBT_GENI_RUN) (void)quiesce();
+-                    irqMask(nullptr, true);
+-                    uwr(nullptr, 0x2ac, 0x80000001u);
+-                    if (bt.clocked && serialClock(false)) bt.gated = true;
+-                    bt.sleep_gated_by_us = true;
+-                }
+-            } else {
+-                bt.sleep_gated_by_us = false;
+-            }
+-        }
+-        bt.sleep_quiesced = true;
+-    }
+-    __atomic_store_n(&bt.sleep_acked, __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+-}
+-void sleepResumeOnWorker() {
+-    if (!bt.sleep_quiesced) return;
+-    bt.sleep_quiesced = false;
+-    if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
+-    if (bt.sleep_gated_by_us) {
+-        bt.sleep_gated_by_us = false;
+-        if (bt.gated) (void)clockVote(nullptr, true);
+-        else if (bt.geni.state == QBT_GENI_STOPPED) (void)qbt_geni_resume(&bt.geni);
+-        irqMask(nullptr, false);
+-    }
+-}
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+-IONotifier *gBtSleepNotifier;
+-IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t);
++IOReturn btSleepInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t);
+ #endif
++void sampleWifiCoex(uint32_t *out_state,uint32_t *out_freq) {
++    *out_state=0;*out_freq=0;
++    if(!nw_wifi_status_get)return;
++    struct nw_wifi_status st{};
++    nw_wifi_status_get(&st);
++    *out_state=st.state;*out_freq=st.freq_mhz;
++}
++void syncWifiCoex(bool forcePush=false) {
++    int32_t req=__atomic_load_n(&bt.coex_mode_req,__ATOMIC_ACQUIRE);
++    if(req!=bt.coex.mode)(void)sheng_bt_coex_set_mode(&bt.coex,req);
++    uint32_t wstate=0,wfreq=0;
++    sampleWifiCoex(&wstate,&wfreq);
++    int changed=0;
++    int active=sheng_bt_coex_evaluate(&bt.coex,__atomic_load_n(&bt.awdl_ch6,__ATOMIC_ACQUIRE),wstate,wfreq,nowNs(nullptr),&changed);
++    if(bt.core && bt.powered && (changed || forcePush))qbt_set_wifi_coex(bt.core,active!=0);
++}
+ void worker(void *,wait_result_t) {
+     thread_set_thread_name(current_thread(),"bluetooth");
++    int initCoex=SHENG_BT_COEX_AUTO;
++    PE_parse_boot_argn("bt-coex",&initCoex,sizeof(initCoex));
++    if(!sheng_bt_valid_coex_mode(initCoex))initCoex=SHENG_BT_COEX_AUTO;
++    sheng_bt_coex_init(&bt.coex,initCoex,SHENG_BT_COEX_HOLD_NS);
++    sheng_bt_sleep_init(&bt.sleep_pol);
++    __atomic_store_n(&bt.coex_mode_req,initCoex,__ATOMIC_RELAXED);
++    __atomic_store_n(&bt.coex_ready,1u,__ATOMIC_RELEASE);
+     struct qbt_platform ops={nullptr,allocate,release,nowNs,writeUart,drained,setRate,flow,clockVote,pump,waitUntil,nativeRx,firmware,firmwarePut,log,nullptr};
+     if (bt.log >= 3) {
+         struct bt_hci_trace *trace = static_cast<struct bt_hci_trace *>(IOMallocZeroData(sizeof(*trace)));
+@@ -505,21 +503,41 @@ void worker(void *,wait_result_t) {
+         }
+     }
+     e=powerOn();if(e)(void)powerOff();powerResult(true,e);
++    if(!e)syncWifiCoex(true);
+     uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0;
+     for(;;) {
+-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+-        if (!gBtSleepNotifier && IOService::getPMRootDomain()) {
+-            gBtSleepNotifier = registerSleepWakeInterest(btSleepWake, nullptr, nullptr);
++        const uint32_t wantSleep=__atomic_load_n(&bt.sleep_want,__ATOMIC_ACQUIRE);
++        if(wantSleep && !bt.sleep_pol.asleep) {
++            if(bt.powered) {
++                pump(nullptr);
++                qbt_step(bt.core);
++            }
++            if(sheng_bt_sleep_enter_worker(&bt.sleep_pol,bt.powered,bt.initializing,bt.gated)) {
++                sheng_bt_sleep_record_quiesce(&bt.sleep_pol,clockVote(nullptr,false));
++            }
++            __atomic_store_n(&bt.sleep_ack,1u,__ATOMIC_RELEASE);
++        } else if(!wantSleep && bt.sleep_pol.asleep) {
++            if(sheng_bt_sleep_exit_worker(&bt.sleep_pol,bt.powered,bt.gated,nowNs(nullptr),&closeAt,&health)) {
++                if(clockVote(nullptr,true)==0) {
++                    __atomic_store_n(&bt.rx_wake,1u,__ATOMIC_RELEASE);
++                    pump(nullptr);
++                }
++            }
++            syncWifiCoex(true);
++            __atomic_store_n(&bt.sleep_ack,0u,__ATOMIC_RELEASE);
+         }
+-#endif
+-        if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
+-            sleepQuiesceOnWorker();
+-            waitUntil(nullptr, UINT64_MAX);
++        if(bt.sleep_pol.asleep) {
++            waitUntil(nullptr,UINT64_MAX);
+             continue;
+         }
+-        if (bt.sleep_quiesced) sleepResumeOnWorker();
+         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
+-        if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
++        if(command){
++            e=command==1?powerOn():powerOff();
++            if(e && command==1)(void)powerOff();
++            powerResult(command==1,e);
++            if(command==1 && !e)syncWifiCoex(true);
++        }
++        syncWifiCoex(false);
+         if(bt.powered) {
+             pump(nullptr);bool active=qbt_transport_active();
+             if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
+@@ -537,6 +555,10 @@ void worker(void *,wait_result_t) {
+         }
+         uint64_t t=nowNs(nullptr);
+         if(t>=health) {
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++            if(!bt.sleep_notifier && IOService::getPMRootDomain())
++                bt.sleep_notifier=registerSleepWakeInterest(btSleepInterest,nullptr,nullptr);
++#endif
+             struct qbt_stats stats;qbt_get_stats(bt.core,&stats);
+             native_bluetooth_stats[2]=bt.baud;native_bluetooth_stats[3]=stats.tx_bytes;native_bluetooth_stats[4]=stats.rx_bytes;
+             native_bluetooth_stats[5]=bt.geni.stats.interrupts;native_bluetooth_stats[6]=stats.timeouts;native_bluetooth_stats[7]=stats.clock_sleeps;
+@@ -550,6 +572,8 @@ void worker(void *,wait_result_t) {
+             native_bluetooth_ibs[0]=stats.wake_ind;native_bluetooth_ibs[1]=stats.wake_ack;native_bluetooth_ibs[2]=stats.sleep_ind;
+             native_bluetooth_ibs[3]=stats.clock_reverts;native_bluetooth_ibs[4]=stats.tx_refused;
+             native_bluetooth_ibs[6]=bt.geni.stats.cancel_timeouts;
++            __atomic_store_n(&bt.coex_clamps,stats.coex_clamps,__ATOMIC_RELAXED);
++            __atomic_store_n(&bt.coex_restores,stats.coex_restores,__ATOMIC_RELAXED);
+             static_assert(QBT_DISCOVERY_COMMANDS == 5, "Update the discovery log ABI");
+             for (unsigned i=0;i<QBT_DISCOVERY_COMMANDS;i++) {
+                 native_bluetooth_discovery[i*3]=stats.discovery.sent[i];
+@@ -563,48 +587,21 @@ void worker(void *,wait_result_t) {
+         }
+         uint64_t deadline=bt.powered?qbt_deadline(bt.core):UINT64_MAX;
+         uint64_t geni=bt.powered && !bt.gated?qbt_geni_deadline(&bt.geni):UINT64_MAX;
+-        if(geni<deadline)deadline=geni;if(health<deadline)deadline=health;if(closeAt && closeAt<deadline)deadline=closeAt;
++        uint64_t coexHold=sheng_bt_coex_next_deadline(&bt.coex);
++        if(geni<deadline)deadline=geni;if(coexHold<deadline)deadline=coexHold;
++        if(health<deadline)deadline=health;if(closeAt && closeAt<deadline)deadline=closeAt;
+         if(!deadline){thread_yield_to_preemption();continue;}
+         waitUntil(nullptr,deadline);
+     }
+ }
+-extern "C" void sheng_bt_sleep_quiesce(void);
+-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+-IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
+-    switch (message) {
+-    case kIOMessageSystemWillSleep:
+-        sheng_bt_sleep_quiesce();
+-        break;
+-    case kIOMessageSystemWillNotSleep:
+-    case kIOMessageSystemHasPoweredOn:
+-        __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
+-        if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
+-        break;
+-    default:
+-        break;
+-    }
+-    return kIOReturnSuccess;
+-}
+-#endif
+ }
++extern "C" void sheng_bluetooth_sleep_quiesce(void);
+ extern "C" void sheng_bt_sleep_quiesce(void) {
+-    if (!__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) return;
+-    const uint32_t already = __atomic_exchange_n(&bt.sleep_requested, 1u, __ATOMIC_ACQ_REL);
+-    const uint32_t seq = already ? __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE)
+-                                 : __atomic_add_fetch(&bt.sleep_seq, 1u, __ATOMIC_ACQ_REL);
+-    wake(nullptr);
+-    for (unsigned i = 0; i < 60u; ++i) {
+-        if ((int32_t)(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
+-        IOSleep(5);
+-    }
++    sheng_bluetooth_sleep_quiesce();
+ }
+ extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
+     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);
+ }
+-extern "C" void sheng_bt_set_awdl_coex(int active) {
+-    __atomic_store_n(&bt.awdl_coex_want, active ? 1u : 0u, __ATOMIC_RELEASE);
+-    if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
+-}
+ struct proc;
+ extern "C" {
+ void proc_iterate(unsigned,int (*)(struct proc *,void *),void *,int (*)(struct proc *,void *),void *);
+@@ -628,6 +625,65 @@ void processWatch(void *,wait_result_t) {
+         IOSleep(2000);
+     }
+ }
++extern "C" void sheng_bt_set_awdl_coex(int active) {
++    const int32_t norm = active ? 1 : 0;
++    if (__atomic_exchange_n(&bt.awdl_ch6, norm, __ATOMIC_ACQ_REL) != norm &&
++        __atomic_load_n(&bt.coex_ready, __ATOMIC_ACQUIRE)) {
++        wake(nullptr);
++    }
++}
++extern "C" void sheng_bluetooth_sleep_quiesce(void) {
++    if (!__atomic_load_n(&bt.coex_ready, __ATOMIC_ACQUIRE)) return;
++    __atomic_store_n(&bt.sleep_ack, 0u, __ATOMIC_RELEASE);
++    __atomic_store_n(&bt.sleep_want, 1u, __ATOMIC_RELEASE);
++    wake(nullptr);
++    for (unsigned waited = 0; waited < 60 && !__atomic_load_n(&bt.sleep_ack, __ATOMIC_ACQUIRE); waited += 2) {
++        IOSleep(2);
++    }
++}
++extern "C" void sheng_bluetooth_wake_resume(void) {
++    if (!__atomic_load_n(&bt.coex_ready, __ATOMIC_ACQUIRE)) return;
++    __atomic_store_n(&bt.sleep_want, 0u, __ATOMIC_RELEASE);
++    wake(nullptr);
++}
++extern "C" int sheng_bt_coex_ctl(int set, int value) {
++    if (!__atomic_load_n(&bt.coex_ready, __ATOMIC_ACQUIRE)) return -99;
++    if (!set) return (int)__atomic_load_n(&bt.coex_mode_req, __ATOMIC_ACQUIRE);
++    if (!sheng_bt_valid_coex_mode(value)) return -99;
++    __atomic_store_n(&bt.coex_mode_req, (int32_t)value, __ATOMIC_RELEASE);
++    wake(nullptr);
++    return value;
++}
++extern "C" size_t sheng_bt_coex_diag(char *out, size_t capacity) {
++    if (!__atomic_load_n(&bt.coex_ready, __ATOMIC_ACQUIRE)) return 0;
++    ShengBtCoexSleepSnapshot snap{};
++    snap.mode = __atomic_load_n(&bt.coex_mode_req, __ATOMIC_RELAXED);
++    snap.active = __atomic_load_n(&bt.coex.active, __ATOMIC_RELAXED);
++    snap.awdl_active = __atomic_load_n(&bt.coex.awdl_active, __ATOMIC_RELAXED);
++    snap.wifi_2g_active = __atomic_load_n(&bt.coex.wifi_2g_active, __ATOMIC_RELAXED);
++    snap.wifi_freq_mhz = __atomic_load_n(&bt.coex.wifi_freq_mhz, __ATOMIC_RELAXED);
++    snap.activations = __atomic_load_n(&bt.coex.activations, __ATOMIC_RELAXED);
++    snap.deactivations = __atomic_load_n(&bt.coex.deactivations, __ATOMIC_RELAXED);
++    snap.coex_clamps = __atomic_load_n(&bt.coex_clamps, __ATOMIC_RELAXED);
++    snap.coex_restores = __atomic_load_n(&bt.coex_restores, __ATOMIC_RELAXED);
++    snap.asleep = __atomic_load_n(&bt.sleep_pol.asleep, __ATOMIC_RELAXED);
++    snap.sleeps = __atomic_load_n(&bt.sleep_pol.sleeps, __ATOMIC_RELAXED);
++    snap.wakes = __atomic_load_n(&bt.sleep_pol.wakes, __ATOMIC_RELAXED);
++    snap.quiesced = __atomic_load_n(&bt.sleep_pol.quiesced, __ATOMIC_RELAXED);
++    snap.quiesce_busy = __atomic_load_n(&bt.sleep_pol.quiesce_busy, __ATOMIC_RELAXED);
++    snap.wake_resumes = __atomic_load_n(&bt.sleep_pol.wake_resumes, __ATOMIC_RELAXED);
++    snap.close_grace_extensions = __atomic_load_n(&bt.sleep_pol.close_grace_extensions, __ATOMIC_RELAXED);
++    return sheng_bt_coex_sleep_diag_text(&snap, out, capacity);
++}
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++namespace {
++IOReturn btSleepInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
++    if (message == kIOMessageSystemWillSleep) sheng_bluetooth_sleep_quiesce();
++    else if (message == kIOMessageSystemHasPoweredOn || message == kIOMessageSystemWillNotSleep) sheng_bluetooth_wake_resume();
++    return kIOReturnSuccess;
++}
++}
++#endif
+ extern "C" void sheng_bluetooth_probe(void) {
+     unsigned enabled=0;
+     if(!PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled)) || !enabled)return;
+diff --git a/package/BootDiagExport.c b/package/BootDiagExport.c
+index 344ae1d..89b4c6e 100644
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -854,6 +854,45 @@ static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settin
+ SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
+             d_pm_settings);
+ 
++// Runtime Bluetooth 2.4 GHz Wi-Fi/AWDL coexistence policy (-1=auto, 0=off, 1=on) and sleep/wake telemetry.
++extern int sheng_bt_coex_ctl(int set, int value) __attribute__((weak_import));
++extern size_t sheng_bt_coex_diag(char *out, size_t capacity) __attribute__((weak_import));
++static int unixnu_bt_coex SYSCTL_HANDLER_ARGS {
++  (void)arg1;
++  (void)arg2;
++  if (!sheng_bt_coex_ctl) return ENOTSUP;
++  int value = sheng_bt_coex_ctl(0, 0);
++  if (value < -1) return ENOENT;
++  const int result = sysctl_handle_int(oidp, &value, 0, req);
++  if (result || !req->newptr) return result;
++  return sheng_bt_coex_ctl(1, value) < -1 ? EINVAL : 0;
++}
++static const char d_bt_coex[]
++#if defined(__APPLE__)
++    __attribute__((section("__DATA_CONST,__const")))
++#endif
++    = "Bluetooth 2.4 GHz Wi-Fi/AWDL LE scan coexistence mode (-1=auto, 0=off, 1=on)";
++SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_coex, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++            NULL, 0, unixnu_bt_coex, "I", d_bt_coex);
++
++static int unixnu_bt_coex_diag SYSCTL_HANDLER_ARGS {
++  (void)oidp;
++  (void)arg1;
++  (void)arg2;
++  if (!sheng_bt_coex_diag) return ENOTSUP;
++  char text[256];
++  const size_t length = sheng_bt_coex_diag(text, sizeof text);
++  if (!length) return ENOENT;
++  return SYSCTL_OUT(req, text, length + 1);
++}
++static const char d_bt_coex_diag[]
++#if defined(__APPLE__)
++    __attribute__((section("__DATA_CONST,__const")))
++#endif
++    = "Bluetooth 2.4 GHz Wi-Fi/AWDL coexistence and platform sleep/wake recovery telemetry";
++SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_coex_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, unixnu_bt_coex_diag, "A", d_bt_coex_diag);
++
+ extern void native_wifi_logf(int, const char *, ...) __attribute__((weak_import));
+ /* Opt-in capture of the cache loader's own error log. Runs on the log writer,
+  * reads one fixed file and stops after two minutes; ordinary boots do no I/O. */
+@@ -1973,3 +2012,45 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
+   IOFreeAligned(chunk, DiagChunk);
+   return rc;
+ }
++
++// Runtime USB Type-C role policy (-1=auto, 0=off, 1=device, 2=host) and SuperSpeed / UCSI Alt-Mode / sleep diagnostics.
++#if defined(__APPLE__)
++#define SHENG_USB_DIAG_WEAK __attribute__((weak_import))
++#define SHENG_USB_DIAG_CONST __attribute__((section("__DATA_CONST,__const")))
++#else
++#define SHENG_USB_DIAG_WEAK __attribute__((weak))
++#define SHENG_USB_DIAG_CONST
++#endif
++extern int qcom_dwc3_set_role_mode(int mode) SHENG_USB_DIAG_WEAK;
++extern int qcom_dwc3_get_role_mode(void) SHENG_USB_DIAG_WEAK;
++extern unsigned qcom_dwc3_format_diag(char *buf, unsigned size) SHENG_USB_DIAG_WEAK;
++
++static int unixnu_usb_role SYSCTL_HANDLER_ARGS {
++  (void)arg1;
++  (void)arg2;
++  if (!qcom_dwc3_get_role_mode || !qcom_dwc3_set_role_mode) return ENOTSUP;
++  int value = qcom_dwc3_get_role_mode();
++  if (value < -1) return ENOENT;
++  const int result = sysctl_handle_int(oidp, &value, 0, req);
++  if (result || !req->newptr) return result;
++  return qcom_dwc3_set_role_mode(value);
++}
++static const char d_usb_role[] SHENG_USB_DIAG_CONST =
++    "USB Type-C role policy (-1=auto UCSI/VBUS, 0=off, 1=force device, 2=force host)";
++SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_role, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++            NULL, 0, unixnu_usb_role, "I", d_usb_role);
++
++static int unixnu_usb_diag SYSCTL_HANDLER_ARGS {
++  (void)oidp;
++  (void)arg1;
++  (void)arg2;
++  if (!qcom_dwc3_format_diag) return ENOTSUP;
++  char text[256];
++  const unsigned length = qcom_dwc3_format_diag(text, sizeof text);
++  if (!length) return ENOENT;
++  return SYSCTL_OUT(req, text, (size_t)length + 1);
++}
++static const char d_usb_diag[] SHENG_USB_DIAG_CONST =
++    "USB Type-C role, SuperSpeed orientation, UCSI Alt-Mode and sleep/wake diagnostics";
++SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
++            NULL, 0, unixnu_usb_diag, "A", d_usb_diag);
+diff --git a/package/BootLog.c b/package/BootLog.c
+index fd3162b..d5ed1ca 100644
+--- a/package/BootLog.c
++++ b/package/BootLog.c
+@@ -291,6 +291,7 @@ extern volatile uint32_t native_bluetooth_processes[4] __attribute__((weak_impor
+ extern volatile uint64_t native_bluetooth_ibs[8] __attribute__((weak_import));
+ extern volatile uint32_t native_bluetooth_discovery[18] __attribute__((weak_import));
+ extern size_t sheng_bluetooth_hci_dump(char *, size_t, uint64_t *) __attribute__((weak_import));
++extern size_t sheng_bt_coex_diag(char *, size_t) __attribute__((weak_import));
+ extern char *volatile native_bluetooth_boot_text __attribute__((weak_import));
+ extern volatile uint32_t native_bluetooth_boot_text_length __attribute__((weak_import));
+ extern volatile uint32_t qbt_transport_activity[4] __attribute__((weak_import));
+@@ -420,6 +421,11 @@ extern volatile uint32_t native_touch_edge_install[3] __attribute__((weak_import
+ extern volatile uint32_t native_touch_hid_multi[3] __attribute__((weak_import));
+ extern volatile int32_t native_backlight_request[6] __attribute__((weak_import));
+ extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
++#if defined(__APPLE__)
++extern unsigned qcom_dwc3_format_diag(char *, unsigned) __attribute__((weak_import));
++#else
++extern unsigned qcom_dwc3_format_diag(char *, unsigned) __attribute__((weak));
++#endif
+ extern volatile uint64_t native_adreno_reassert_ticks __attribute__((weak_import));
+ extern volatile uint64_t native_adreno_cache_stats[5] __attribute__((weak_import));
+ // NativeAdrenoPublish.cpp: per process name that opened the GPU, and the processes that asked the Metal discovery for its plugin.
+@@ -1892,6 +1898,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
+           native_bluetooth_processes[0],native_bluetooth_processes[1],native_bluetooth_processes[2],native_bluetooth_processes[3]);
+       at=put(out,at,cap,row,sizeof row);
+     }
++    if(&sheng_bt_coex_diag) {
++      char coex[220];
++      if(sheng_bt_coex_diag(coex,sizeof coex)) {
++        snprintf(row,sizeof row,"[bluetooth coex] %s",coex);
++        at=put(out,at,cap,row,sizeof row);
++      }
++    }
+     if(&native_bluetooth_boot_state && native_bluetooth_boot_state[0]) {
+       volatile uint32_t *s=native_bluetooth_boot_state;
+       snprintf(row,sizeof row,boot_log_bluetooth_boot_format,
+@@ -2244,6 +2257,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
+       at = put(out, at, cap, row, sizeof row);
+       snprintf(row, sizeof row, "[usb host] role=%x n=%u xhci=%x cmd=%x sts=%x port=%x/%x hcs=%x dev=%u last=%x", native_usb_stats[44], native_usb_stats[45], native_usb_stats[46], native_usb_stats[47], native_usb_stats[48], native_usb_stats[49], native_usb_stats[50], native_usb_stats[51], native_usb_stats[52], native_usb_stats[53]);
+       at = put(out, at, cap, row, sizeof row);
++      if (qcom_dwc3_format_diag) {
++        char usb_pol[184];
++        if (qcom_dwc3_format_diag(usb_pol, sizeof usb_pol)) {
++          snprintf(row, sizeof row, "[usb policy] %s", usb_pol);
++          at = put(out, at, cap, row, sizeof row);
++        }
++      }
+     }
+     snprintf(row, sizeof row, boot_log_battery_format,
+              native_battery_stats[0], native_battery_stats[1], native_battery_stats[2], native_battery_stats[3], native_battery_stats[4],
+diff --git a/package/UsbProbe.cpp b/package/UsbProbe.cpp
+index abd16a0..9836b19 100644
+--- a/package/UsbProbe.cpp
++++ b/package/UsbProbe.cpp
+@@ -7,6 +7,15 @@
+ #include <libkern/OSKextLib.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/thread.h>
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++#include <IOKit/IOMessage.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
++#endif
++#if defined(__APPLE__)
++#define SHENG_USB_WEAK_IMPORT __attribute__((weak_import))
++#else
++#define SHENG_USB_WEAK_IMPORT __attribute__((weak))
++#endif
+ extern kmod_info_t g_kernel_kmod_info;
+ extern "C" bool qcom_dwc3_bring_up(void);
+ extern "C" void qcom_dwc3_publish(void);
+@@ -14,7 +23,49 @@ extern "C" void qcom_dwc3_diag(bool);
+ extern "C" void qcom_dwc3_static_init(void) __asm__("__GLOBAL__sub_I_QcomDwc3.cpp");
+ extern "C" volatile uint32_t native_usb_stats[54];
+ extern "C" void qcom_dwc3_host_load(int);
++extern "C" int qcom_dwc3_set_role_mode(int) SHENG_USB_WEAK_IMPORT;
++extern "C" void qcom_dwc3_sleep_quiesce(void) SHENG_USB_WEAK_IMPORT;
++extern "C" void qcom_dwc3_wake_resume(void) SHENG_USB_WEAK_IMPORT;
++
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++namespace {
++IONotifier *gUsbSleepNotifier;
++IOReturn usbSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
++    switch (message) {
++    case kIOMessageSystemWillSleep:
++        if (qcom_dwc3_sleep_quiesce) qcom_dwc3_sleep_quiesce();
++        break;
++    case kIOMessageSystemHasPoweredOn:
++    case kIOMessageSystemWillNotSleep:
++        if (qcom_dwc3_wake_resume) qcom_dwc3_wake_resume();
++        break;
++    default:
++        break;
++    }
++    return kIOReturnSuccess;
++}
++void usbSleepRegisterThread(void *, wait_result_t) {
++    for (unsigned tries = 0; tries <= 240 && !gUsbSleepNotifier; ++tries) {
++        if (IOService::getPMRootDomain()) gUsbSleepNotifier = registerSleepWakeInterest(usbSleepWake, nullptr, nullptr);
++        if (!gUsbSleepNotifier) IOSleep(250);
++    }
++    thread_terminate(current_thread());
++}
++void registerUsbSleepWake() {
++    if (!qcom_dwc3_sleep_quiesce && !qcom_dwc3_wake_resume) return;
++    if (IOService::getPMRootDomain()) gUsbSleepNotifier = registerSleepWakeInterest(usbSleepWake, nullptr, nullptr);
++    if (!gUsbSleepNotifier) {
++        thread_t thread = nullptr;
++        if (kernel_thread_start(usbSleepRegisterThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
++    }
++}
++}  // namespace
++#endif
++
+ static void worker(void *, wait_result_t) {
++    int roleMode = -1;
++    if (qcom_dwc3_set_role_mode && PE_parse_boot_argn("usb-role", &roleMode, sizeof roleMode))
++        (void)qcom_dwc3_set_role_mode(roleMode);
+     IOSleep(3000);
+     if (qcom_dwc3_bring_up()) {
+         // AppleUSBXDCI has no personality of its own, so nothing has loaded it: its constructors and metaclasses, and those of
+@@ -31,6 +82,9 @@ static void worker(void *, wait_result_t) {
+             if (OSMetaClass::postModLoad(handle)) native_usb_stats[0] = (uint32_t)-11;
+             else {
+                 qcom_dwc3_publish();
++#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++                registerUsbSleepWake();
++#endif
+                 unsigned mode = 0;
+                 PE_parse_boot_argn("usb", &mode, sizeof mode);
+                 if (mode == 2 || mode == 3) qcom_dwc3_diag(mode == 3);
+diff --git a/package/tests/bluetooth_coex_sleep_host.c b/package/tests/bluetooth_coex_sleep_host.c
+new file mode 100644
+index 0000000..bc3d576
+--- /dev/null
++++ b/package/tests/bluetooth_coex_sleep_host.c
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host tests of the 2.4 GHz Wi-Fi/AWDL Bluetooth coexistence & platform sleep/wake state machines (package/BluetoothCoexSleep.h).
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../BluetoothCoexSleep.h"
++
++static unsigned checks;
++#define CHECK(x) do { \
++    if (!(x)) { \
++        fprintf(stderr, "%s:%d: FAIL %s\n", __FILE__, __LINE__, #x); \
++        exit(1); \
++    } \
++    ++checks; \
++} while (0)
++
++int main(void)
++{
++    /* 1. Mode and 2.4 GHz ISM band boundary classification (2412..2484 MHz ch 1..14 vs 5/6 GHz). */
++    CHECK(sheng_bt_valid_coex_mode(SHENG_BT_COEX_AUTO));
++    CHECK(sheng_bt_valid_coex_mode(SHENG_BT_COEX_OFF));
++    CHECK(sheng_bt_valid_coex_mode(SHENG_BT_COEX_ON));
++    CHECK(!sheng_bt_valid_coex_mode(-2) && !sheng_bt_valid_coex_mode(2));
++
++    CHECK(!sheng_bt_is_wifi_2g_mhz(0u) && !sheng_bt_is_wifi_2g_mhz(2411u));
++    CHECK(sheng_bt_is_wifi_2g_mhz(2412u) && sheng_bt_is_wifi_2g_mhz(2437u) && sheng_bt_is_wifi_2g_mhz(2472u) && sheng_bt_is_wifi_2g_mhz(2484u));
++    CHECK(!sheng_bt_is_wifi_2g_mhz(2485u) && !sheng_bt_is_wifi_2g_mhz(5180u) && !sheng_bt_is_wifi_2g_mhz(5745u) && !sheng_bt_is_wifi_2g_mhz(5955u));
++
++    /* 2. Automatic coexistence activation, 5 GHz immunity, AWDL ch 6 instant trigger, and 3 s hold-off release hysteresis. */
++    ShengBtCoexPolicy p;
++    sheng_bt_coex_init(&p, SHENG_BT_COEX_AUTO, SHENG_BT_COEX_HOLD_NS);
++    int changed = -1;
++
++    /* Unassociated or scanning on 2.4 GHz (state < 4) must NOT clamp BLE scan. */
++    CHECK(sheng_bt_coex_evaluate(&p, 0, 2u /* NW_STA_SCANNING */, 2437u, 1000000000ULL, &changed) == 0);
++    CHECK(changed == 0 && p.wifi_freq_mhz == 0u && sheng_bt_coex_next_deadline(&p) == UINT64_MAX);
++
++    /* Associated on 5 GHz (5180 MHz, NW_STA_UP = 6) without AWDL must stay unclamped. */
++    CHECK(sheng_bt_coex_evaluate(&p, 0, 6u, 5180u, 2000000000ULL, &changed) == 0);
++    CHECK(changed == 0 && p.wifi_freq_mhz == 5180u && p.wifi_2g_active == 0u);
++
++    /* AirDrop / awdl0 activates social channel 6 while Wi-Fi is on 5 GHz -> instantaneous coexistence clamp! */
++    CHECK(sheng_bt_coex_evaluate(&p, 1, 6u, 5180u, 3000000000ULL, &changed) == 1);
++    CHECK(changed == 1 && p.activations == 1u && p.awdl_triggers == 1u && p.wifi_2g_triggers == 0u);
++    /* While AWDL demand is still live, no release timer is needed yet. */
++    CHECK(sheng_bt_coex_next_deadline(&p) == UINT64_MAX);
++
++    /* Rapid AWDL channel-hop burst: ch 6 drops at t = 3.2 s, re-enters at 4.5 s, drops at 5.0 s -> ZERO thrashing! */
++    CHECK(sheng_bt_coex_evaluate(&p, 0, 6u, 5180u, 3200000000ULL, &changed) == 1);
++    CHECK(changed == 0 && sheng_bt_coex_next_deadline(&p) == 6000000000ULL);
++    CHECK(sheng_bt_coex_evaluate(&p, 1, 6u, 5180u, 4500000000ULL, &changed) == 1);
++    CHECK(changed == 0 && p.activations == 1u);   /* renewed hold_until to 7.5 s without toggling HCI 0x2041 */
++    CHECK(sheng_bt_coex_evaluate(&p, 0, 6u, 5180u, 5000000000ULL, &changed) == 1);
++    CHECK(changed == 0 && sheng_bt_coex_next_deadline(&p) == 7500000000ULL);
++
++    /* At t = 7.499 s still held; at t = 7.500 s cleanly releases! */
++    CHECK(sheng_bt_coex_evaluate(&p, 0, 6u, 5180u, 7499999999ULL, &changed) == 1 && changed == 0);
++    CHECK(sheng_bt_coex_evaluate(&p, 0, 6u, 5180u, 7500000000ULL, &changed) == 0 && changed == 1);
++    CHECK(p.deactivations == 1u && sheng_bt_coex_next_deadline(&p) == UINT64_MAX);
++
++    /* Infrastructure Wi-Fi roams to 2.4 GHz channel 11 (2462 MHz, NW_STA_AUTH = 4) -> immediate activation. */
++    CHECK(sheng_bt_coex_evaluate(&p, 0, 4u, 2462u, 10000000000ULL, &changed) == 1);
++    CHECK(changed == 1 && p.activations == 2u && p.wifi_2g_triggers == 1u && p.wifi_2g_active == 1u);
++
++    /* Manual runtime sysctl overrides: force off (0), force on (1), back to auto (-1), and invalid rejection. */
++    CHECK(sheng_bt_coex_set_mode(&p, 99) == -1 && p.mode == SHENG_BT_COEX_AUTO);
++    CHECK(sheng_bt_coex_set_mode(&p, SHENG_BT_COEX_OFF) == 0);
++    CHECK(sheng_bt_coex_evaluate(&p, 1, 6u, 2437u, 11000000000ULL, &changed) == 0 && changed == 1);
++    CHECK(sheng_bt_coex_set_mode(&p, SHENG_BT_COEX_ON) == 0);
++    CHECK(sheng_bt_coex_evaluate(&p, 0, 1u, 0u, 12000000000ULL, &changed) == 1 && changed == 1);
++    CHECK(sheng_bt_coex_set_mode(&p, SHENG_BT_COEX_AUTO) == 0);
++    CHECK(sheng_bt_coex_evaluate(&p, 0, 1u, 0u, 13000000000ULL, &changed) == 0 && changed == 1);
++
++    /* 3. Platform sleep quiesce, missed GPIO 79 wake recovery, and post-wake closeAt grace extension. */
++    ShengBtSleepPolicy sp;
++    sheng_bt_sleep_init(&sp);
++
++    /* Powered and active (not yet gated): enter_worker asks worker to quiesce UART14 via clockVote(false). */
++    CHECK(sheng_bt_sleep_enter_worker(&sp, 1, 0, 0) == 1);
++    CHECK(sp.asleep == 1u && sp.sleeps == 1u);
++    /* Duplicate sleep notification while asleep is idempotent. */
++    CHECK(sheng_bt_sleep_enter_worker(&sp, 1, 0, 1) == 0 && sp.sleeps == 1u);
++    sheng_bt_sleep_record_quiesce(&sp, 0);
++    CHECK(sp.quiesced == 2u && sp.quiesce_busy == 0u);
++
++    /* Wake when closeAt was armed at t = 10.2 s and system wakes at t = 50.0 s:
++     * without grace extension, 50.0 s >= 10.2 s would accidentally powerOff() WCN7850! */
++    uint64_t close_at = 10200000000ULL, health_at = 0;
++    CHECK(sheng_bt_sleep_exit_worker(&sp, 1, 1 /* gated */, 50000000000ULL, &close_at, &health_at) == 1);
++    CHECK(sp.asleep == 0u && sp.wakes == 1u && sp.wake_resumes == 1u && sp.close_grace_extensions == 1u);
++    CHECK(close_at == 50000000000ULL + SHENG_BT_WAKE_CLOSE_GRACE_NS);
++    CHECK(health_at == 51000000000ULL);
++
++    /* Busy quiesce accounting & unpowered sleep/wake safety. */
++    CHECK(sheng_bt_sleep_enter_worker(&sp, 1, 0, 0) == 1);
++    sheng_bt_sleep_record_quiesce(&sp, -16 /* -EBUSY */);
++    CHECK(sp.quiesce_busy == 1u);
++    close_at = 0;
++    CHECK(sheng_bt_sleep_exit_worker(&sp, 0 /* unpowered */, 0, 60000000000ULL, &close_at, &health_at) == 0);
++    CHECK(close_at == 0u && sp.close_grace_extensions == 1u && sp.wakes == 2u);
++
++    /* 4. Diagnostic snapshot formatting and strict buffer truncation bounds. */
++    ShengBtCoexSleepSnapshot snap = {
++        .mode = SHENG_BT_COEX_AUTO, .active = 1, .awdl_active = 1, .wifi_2g_active = 0, .wifi_freq_mhz = 5180,
++        .activations = 3, .deactivations = 2, .coex_clamps = 9, .coex_restores = 8,
++        .asleep = 0, .sleeps = 2, .wakes = 2, .quiesced = 2, .quiesce_busy = 1, .wake_resumes = 1, .close_grace_extensions = 1
++    };
++    char text[SHENG_BT_DIAG_TEXT];
++    const size_t len = sheng_bt_coex_sleep_diag_text(&snap, text, sizeof text);
++    CHECK(len > 80u && len == strlen(text));
++    CHECK(strstr(text, "coex=1 mode=auto awdl=1 wifi2g=0 freq=5180 ") == text);
++    CHECK(strstr(text, "clamps=9 restores=8 asleep=0 sleeps=2 wakes=2 quiesced=2 busy=1 resumes=1 grace=1") != NULL);
++
++    for (size_t cap = 1; cap <= 48; ++cap) {
++        char tiny[49];
++        memset(tiny, 0xa5, sizeof tiny);
++        const size_t n = sheng_bt_coex_sleep_diag_text(&snap, tiny, cap);
++        CHECK(n < cap && tiny[n] == '\0' && (unsigned char)tiny[cap] == 0xa5u);
++    }
++    CHECK(sheng_bt_coex_sleep_diag_text(&snap, NULL, 16u) == 0u);
++    CHECK(sheng_bt_coex_sleep_diag_text(&snap, text, 0u) == 0u);
++
++    printf("PASS bluetooth_coex_sleep: %u checks\n", checks);
++    return 0;
++}
+diff --git a/package/tests/usb_dwc3_sim_host.cpp b/package/tests/usb_dwc3_sim_host.cpp
+new file mode 100644
+index 0000000..d1fca09
+--- /dev/null
++++ b/package/tests/usb_dwc3_sim_host.cpp
+@@ -0,0 +1,713 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// End-to-end ASan + UBSan + LSan host hardware simulation of unmodified production
++// drivers/QcomDwc3/QcomDwc3.cpp + package/UsbProbe.cpp + package/GeniI2c.c + package/QcomRpmh.c.
++// Verifies SM8550 MMIO register sequencing (GCC PIPE clock XO parking + DWC3 PHYSoftRst before QMP BCR reset,
++// PS5169 0xc0/0xd0 & QMP Type-C 0x2/0x3 orientation flips, same-role GCTL core soft-reset resync,
++// boot/plug transient failure self-healing to 10 Gbps SuperSpeed + QSCRATCH PIPE3 clock restore,
++// 4-lane DisplayPort Alt-Mode dock USB 2.0 host preservation & lane protection, MiPPS SET_UOR wall-brick immunity,
++// UsbProbe IOPMrootDomain sleep/wake quiesce & asleep cable-flip / xHCI HSE rebounce, and zero IOMemoryMap leaks).
++
++#include <assert.h>
++#include <pthread.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "../../drivers/QcomDwc3/QcomUcsi.h"
++#include "../../drivers/QcomDwc3/QcomUsbPolicy.h"
++#include "../GeniI2c.h"
++#include "../QcomRpmh.h"
++
++// Include stub kernel headers shared with QcomDwc3.cpp and UsbProbe.cpp.
++#include "IOKit/IOLib.h"
++#include "IOKit/IOService.h"
++#include "IOKit/IODeviceMemory.h"
++#include "IOKit/IOBufferMemoryDescriptor.h"
++#include "IOKit/IOPlatformExpert.h"
++#include "IOKit/IOMessage.h"
++#include "IOKit/pwr_mgt/RootDomain.h"
++#include "libkern/c++/OSMetaClass.h"
++#include "libkern/OSKextLib.h"
++#include "kern/thread.h"
++#include "kern/clock.h"
++#include "pexpert/pexpert.h"
++#include "OriginalUsbXdciABI.h"
++#include "OriginalUsbXhciABI.h"
++
++static unsigned g_checks = 0;
++#define CHECK(cond)                                                                 \
++    do {                                                                            \
++        if (!(cond)) {                                                              \
++            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
++            exit(1);                                                                \
++        }                                                                           \
++        ++g_checks;                                                                 \
++    } while (0)
++
++// ---- Simulated SM8550 Register Windows ----
++struct Sm8550HwModel {
++    uint32_t gcc[0x1f0000 / 4];
++    uint32_t tcsr[0x1000 / 4];
++    uint32_t eusb2[0x1000 / 4];
++    uint32_t qscratch[0x1000 / 4];
++    uint32_t dwc3_core[0x8000 / 4];
++    uint32_t dwc3_glob[0x1000 / 4];
++    uint32_t tlmm[0x30000 / 4];
++    uint32_t geni_se0[0x4000 / 4];
++    uint32_t qmp[0x3000 / 4];
++    uint32_t smmu[0xd0000 / 4];
++    uint32_t rsc[0x10000 / 4];
++    uint8_t cmd_db[0x20000];
++    uint32_t spmi_core[0x3000 / 4];
++    uint32_t spmi_cnfg[0x2000 / 4];
++    uint32_t spmi_obs[0x1000 / 4];
++    uint32_t spmi_chn[0x4000 / 4];
++
++    // PS5169 I2C responder state on QUP1_SE0 (0xa80000, addr 0x28)
++    bool ps5169_present;
++    uint8_t ps5169_regs[256];
++    uint8_t ps5169_ptr;
++    uint32_t geni_last_cmd;
++    bool geni_cmd_pending;
++    bool geni_tx_armed;
++
++    // Hardware invariant monitors
++    uint32_t prev_bcr_50000;
++    uint32_t prev_bcr_50008;
++    uint32_t qmp_reset_pulses;
++    uint32_t pipe_xo_parked_on_reset;
++    uint32_t phy_softrst_held_on_hot_reset;
++    bool globals_mapped;
++
++    uint32_t prev_gctl;
++    uint32_t gctl_soft_resets;
++
++    // Active map leak counter
++    int active_maps;
++    int total_maps;
++};
++
++static Sm8550HwModel gHw;
++
++static void put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
++static void put_le32(uint8_t *p, uint32_t v) { put_le16(p, (uint16_t)v); put_le16(p + 2, (uint16_t)(v >> 16)); }
++
++static void init_cmd_db(void) {
++    memset(gHw.cmd_db, 0, sizeof gHw.cmd_db);
++    put_le32(gHw.cmd_db + 0, 1);
++    put_le32(gHw.cmd_db + 4, QCOM_CMD_DB_MAGIC);
++    static const struct { const char *name; uint32_t addr; uint16_t aux[4]; uint16_t aux_bytes; } entries[] = {
++        {"ldoe1",  0x30100, {0, 0, 0, 0}, 0},
++        {"ldoe3",  0x30200, {0, 0, 0, 0}, 0},
++        {"ldob15", 0x30300, {0, 0, 0, 0}, 0},
++        {"ldob5",  0x30400, {0, 0, 0, 0}, 0},
++        {"ldof3",  0x30500, {0, 0, 0, 0}, 0},
++        {"xo.lvl", 0x30600, {0, 0, 0, 0}, 0},
++        {"SN2",    0x30700, {1000, 0, 16, 0}, 8},
++    };
++    const uint16_t count = (uint16_t)(sizeof entries / sizeof entries[0]);
++    const uint16_t heads_off = 0;
++    const uint16_t data_off = (uint16_t)(count * 24);
++    uint8_t *slave = gHw.cmd_db + 8;
++    put_le16(slave + 0, 3);         // VRM/ARC/BCM combined slave record
++    put_le16(slave + 2, heads_off);
++    put_le16(slave + 4, data_off);
++    put_le16(slave + 6, count);
++    uint16_t aux_cursor = 0;
++    for (uint16_t i = 0; i < count; ++i) {
++        uint8_t *e = gHw.cmd_db + 144 + heads_off + i * 24;
++        for (unsigned c = 0; c < 8 && entries[i].name[c]; ++c) e[c] = (uint8_t)entries[i].name[c];
++        put_le32(e + 16, entries[i].addr);
++        put_le16(e + 20, entries[i].aux_bytes);
++        put_le16(e + 22, aux_cursor);
++        for (unsigned k = 0; k < entries[i].aux_bytes / 2; ++k)
++            put_le16(gHw.cmd_db + 144 + data_off + aux_cursor + k * 2, entries[i].aux[k]);
++        aux_cursor = (uint16_t)(aux_cursor + entries[i].aux_bytes);
++    }
++}
++
++static void init_hw_model(void) {
++    memset(&gHw, 0, sizeof gHw);
++    init_cmd_db();
++    gHw.rsc[0] = 3u << 16;   // RSC DRV major v3
++    // GCC DFS table at 0x18010 + 0x1c: entry 0 is XO (src 0, div 1)
++    gHw.gcc[(0x18010 + 0x1c) / 4] = 1u;
++    gHw.gcc[0x3906c / 4] = QUSB_GCC_PIPE_SRC_XO;
++    // SPMI arbiter v7: 2 APIDs, APID 1 maps SID 7 peripheral 0xfd (PM8550B eUSB2 repeater), owner EE 0
++    gHw.spmi_core[0x4 / 4] = 2u;
++    gHw.spmi_core[(0x2000 + 4 * 1) / 4] = 0x7fdu << 8;
++    gHw.spmi_cnfg[1] = 0u;
++    gHw.spmi_obs[(0x20 * 1 + 8) / 4] = 1u;    // status = done
++    gHw.spmi_obs[(0x20 * 1 + 24) / 4] = 0x80u; // kQcomRepeaterOk
++    gHw.spmi_chn[(0x1000 * 1 + 8) / 4] = 1u;  // status = done
++
++    // APPS SMMU @ 0x15000000: 16 groups, 8 banks, 16 pages (idr1 bits 30:28 = 3 -> 1<<(3+1)=16)
++    gHw.smmu[0x20 / 4] = 16u;
++    gHw.smmu[0x24 / 4] = (3u << 28) | 8u;
++
++    // GENI SE0 @ 0xa80000: I2C proto 3, FIFO depth 16
++    gHw.geni_se0[GENI_FW_REVISION / 4] = (GENI_PROTO_I2C << 8) | 0x47u;
++    gHw.geni_se0[GENI_CLK_CFG / 4] = 0x71u;
++    gHw.geni_se0[GENI_SCL_COUNTERS / 4] = (10u << 20) | (12u << 10) | 26u;
++    gHw.geni_se0[GENI_HW_PARAM_0 / 4] = 16u << 16;
++    gHw.geni_se0[GENI_HW_PARAM_1 / 4] = 16u << 16;
++    gHw.ps5169_present = true;
++    gHw.ps5169_regs[0xac] = 0x69;
++    gHw.ps5169_regs[0xad] = 0x51;
++
++    // QMP status (kQmpStatus = 0x1200 + 0x14 or wherever rd(kQmpStatus) reads: bit 6 == 0 means locked!)
++    // Zero-initialized qmp[] already has bit 6 == 0 (PCS ready)!
++
++    // DWC3 globals @ 0xa60c000: GSNPSID @ +0x120 = 0x5533310a, HWPARAMS0/6/7
++    gHw.dwc3_glob[0x120 / 4] = 0x5533310au;
++    gHw.dwc3_glob[0x140 / 4] = 64u << 8;
++    gHw.dwc3_glob[0x15c / 4] = 2048u << 16;
++    gHw.dwc3_glob[0x700 / 4] = 4u;  // SuperSpeed DEVSPD=4
++
++    // xHCI @ 0xa600000: CAPLENGTH = 0x20, HCSPARAMS1 = 0x02000140
++    gHw.dwc3_core[0] = 0x01000020u;
++    gHw.dwc3_core[1] = 0x02000140u;
++}
++
++static void step_hw_sim(void) {
++    // Monitor QMP PHY BCR reset rising edge (0x50000 and 0x50008):
++    // Invariant: GCC 0x3906c MUST be parked on XO (2u), and once globals are mapped, GUSB3PIPECTL bit 31 MUST be set!
++    const uint32_t b50000 = gHw.gcc[0x50000 / 4] & 1u;
++    const uint32_t b50008 = gHw.gcc[0x50008 / 4] & 1u;
++    if ((b50000 && !gHw.prev_bcr_50000) || (b50008 && !gHw.prev_bcr_50008)) {
++        gHw.qmp_reset_pulses++;
++        CHECK((gHw.gcc[0x3906c / 4] & QUSB_GCC_PIPE_SRC_MASK) == QUSB_GCC_PIPE_SRC_XO);
++        gHw.pipe_xo_parked_on_reset++;
++        if (gHw.globals_mapped) {
++            CHECK((gHw.dwc3_glob[0x2c0 / 4] & QUSB_PIPECTL_PHY_SOFTRST) != 0u);
++            gHw.phy_softrst_held_on_hot_reset++;
++        }
++    }
++    gHw.prev_bcr_50000 = b50000;
++    gHw.prev_bcr_50008 = b50008;
++
++    // Monitor DWC3 GCTL.CORESOFTRESET (bit 11 of +0x110) rising edge
++    const uint32_t gctl_rst = gHw.dwc3_glob[0x110 / 4] & (1u << 11);
++    if (gctl_rst && !gHw.prev_gctl) gHw.gctl_soft_resets++;
++    gHw.prev_gctl = gctl_rst;
++
++    // Auto-clear RCG CMD UPDATE bit 0 on SM8550 USB30 RCGs (master 0x3902c, mock_utmi 0x39044, pipe 0x39070)
++    gHw.gcc[0x3902c / 4] &= ~1u;
++    gHw.gcc[0x39044 / 4] &= ~1u;
++    gHw.gcc[0x39070 / 4] &= ~1u;
++
++    // SPMI observer/write completion stays ready
++    gHw.spmi_obs[(0x20 * 1 + 8) / 4] = 1u;
++    gHw.spmi_obs[(0x20 * 1 + 24) / 4] = 0x80u;
++    gHw.spmi_chn[(0x1000 * 1 + 8) / 4] = 1u;
++
++    // Step GENI SE0 I2C state machine for PS5169 @ 0x28
++    uint32_t *se = gHw.geni_se0;
++    if (se[GENI_M_IRQ_CLEAR / 4]) {
++        se[GENI_M_IRQ_STATUS / 4] &= ~se[GENI_M_IRQ_CLEAR / 4];
++        se[GENI_M_IRQ_CLEAR / 4] = 0;
++    }
++    if (se[GENI_M_CMD_CTRL / 4]) {
++        const uint32_t ctrl = se[GENI_M_CMD_CTRL / 4];
++        se[GENI_M_CMD_CTRL / 4] = 0;
++        gHw.geni_cmd_pending = false;
++        if (ctrl & GENI_CMD_CTRL_CANCEL) se[GENI_M_IRQ_STATUS / 4] |= GENI_M_CMD_CANCEL;
++        if (ctrl & GENI_CMD_CTRL_ABORT) se[GENI_M_IRQ_STATUS / 4] |= GENI_M_CMD_ABORT;
++    }
++    const uint32_t cmd = se[GENI_M_CMD0 / 4];
++    if (cmd != 0) {
++        gHw.geni_last_cmd = cmd;
++        se[GENI_M_CMD0 / 4] = 0;
++        gHw.geni_cmd_pending = true;
++        gHw.geni_tx_armed = false;
++    }
++    if (gHw.geni_cmd_pending && se[GENI_M_IRQ_STATUS / 4] == 0) {
++        const uint32_t op = gHw.geni_last_cmd >> 27;
++        if (op == GENI_OP_WRITE) {
++            if (!gHw.geni_tx_armed && se[GENI_TX_WATERMARK / 4] != 0) {
++                gHw.geni_tx_armed = true;
++                se[GENI_M_IRQ_STATUS / 4] = GENI_M_TX_WATERMARK;
++            } else if (gHw.geni_tx_armed && se[GENI_TX_WATERMARK / 4] == 0) {
++                gHw.geni_cmd_pending = false;
++                if (!gHw.ps5169_present) {
++                    se[GENI_M_IRQ_STATUS / 4] = (1u << 10) | GENI_M_CMD_DONE;
++                } else {
++                    const uint32_t word = se[GENI_TX_FIFO / 4];
++                    const uint32_t len = se[GENI_TX_LEN / 4];
++                    gHw.ps5169_ptr = (uint8_t)(word & 0xffu);
++                    if (len >= 2) gHw.ps5169_regs[gHw.ps5169_ptr] = (uint8_t)((word >> 8) & 0xffu);
++                    se[GENI_M_IRQ_STATUS / 4] = GENI_M_CMD_DONE;
++                }
++            }
++        } else if (op == GENI_OP_READ) {
++            gHw.geni_cmd_pending = false;
++            if (!gHw.ps5169_present) {
++                se[GENI_M_IRQ_STATUS / 4] = (1u << 10) | GENI_M_CMD_DONE;
++            } else {
++                se[GENI_RX_FIFO_STATUS / 4] = 1u;
++                se[GENI_RX_FIFO / 4] = gHw.ps5169_regs[gHw.ps5169_ptr++];
++                se[GENI_M_IRQ_STATUS / 4] = GENI_M_CMD_DONE;
++            }
++        }
++    }
++}
++
++// Linker --wrap hooks on geni_i2c_start_write / geni_i2c_start_read so any pending MMIOGENI_M_IRQ_CLEAR
++// store from the previous transfer takes effect synchronously before the next I2C command begins.
++extern "C" int __real_geni_i2c_start_write(GeniI2c *g, uint8_t reg, uint8_t value);
++extern "C" int __real_geni_i2c_start_read(GeniI2c *g, uint8_t reg);
++extern "C" int __wrap_geni_i2c_start_write(GeniI2c *g, uint8_t reg, uint8_t value) {
++    step_hw_sim();
++    return __real_geni_i2c_start_write(g, reg, value);
++}
++extern "C" int __wrap_geni_i2c_start_read(GeniI2c *g, uint8_t reg) {
++    step_hw_sim();
++    return __real_geni_i2c_start_read(g, reg);
++}
++
++// ---- Stub Kernel / IOKit Runtime Implementation ----
++kmod_info_t g_kernel_kmod_info = {"com.unixnu.sheng.test"};
++
++static int g_boot_usb = 1;
++static int g_boot_usb_role = -99;
++static int g_has_boot_usb_role = 0;
++
++extern "C" bool PE_parse_boot_argn(const char *name, void *val, int max_len) {
++    if (!strcmp(name, "usb") && max_len == 4) {
++        *(uint32_t *)val = (uint32_t)g_boot_usb;
++        return true;
++    }
++    if (!strcmp(name, "usb-role") && max_len == 4 && g_has_boot_usb_role) {
++        *(int *)val = g_boot_usb_role;
++        return true;
++    }
++    return false;
++}
++
++extern "C" void IOLog(const char *fmt, ...) {
++    (void)fmt;
++}
++
++extern "C" void IODelay(unsigned us) {
++    (void)us;
++    step_hw_sim();
++}
++
++extern "C" void IOSleep(unsigned ms) {
++    step_hw_sim();
++    if (ms > 0) usleep(ms > 20 ? 1000 : 200);
++    step_hw_sim();
++}
++
++extern "C" void *IOMallocData(size_t size) { return calloc(1, size); }
++extern "C" void IOFreeData(void *ptr, size_t size) { (void)size; free(ptr); }
++
++extern "C" uint64_t mach_absolute_time(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
++}
++
++extern "C" void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64_t *deadline) {
++    *deadline = mach_absolute_time() + (uint64_t)interval * (uint64_t)scale;
++}
++
++struct IOLock {
++    pthread_mutex_t mu;
++    pthread_cond_t cv;
++};
++
++extern "C" IOLock *IOLockAlloc(void) {
++    IOLock *l = new IOLock();
++    pthread_mutex_init(&l->mu, nullptr);
++    pthread_cond_init(&l->cv, nullptr);
++    return l;
++}
++extern "C" void IOLockLock(IOLock *l) { pthread_mutex_lock(&l->mu); }
++extern "C" void IOLockUnlock(IOLock *l) { pthread_mutex_unlock(&l->mu); }
++extern "C" void IOLockWakeup(IOLock *l, void *event, bool oneThread) {
++    (void)l; (void)event; (void)oneThread;
++    pthread_cond_broadcast(&l->cv);
++}
++extern "C" int IOLockSleep(IOLock *l, void *event, int interruptible) {
++    (void)event; (void)interruptible;
++    pthread_cond_wait(&l->cv, &l->mu);
++    return 0;
++}
++extern "C" int IOLockSleepDeadline(IOLock *l, void *event, uint64_t deadline, int interruptible) {
++    (void)event; (void)interruptible;
++    const uint64_t now = mach_absolute_time();
++    const uint64_t wait_ns = deadline > now ? (deadline - now > 20000000ull ? 20000000ull : deadline - now) : 1000000ull;
++    struct timespec ts;
++    clock_gettime(CLOCK_REALTIME, &ts);
++    ts.tv_nsec += (long)wait_ns;
++    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += ts.tv_nsec / 1000000000L; ts.tv_nsec %= 1000000000L; }
++    pthread_cond_timedwait(&l->cv, &l->mu, &ts);
++    return 0;
++}
++
++struct ThreadTrampoline {
++    void (*fn)(void *, wait_result_t);
++    void *arg;
++};
++static void *thread_entry(void *p) {
++    ThreadTrampoline *t = static_cast<ThreadTrampoline *>(p);
++    auto fn = t->fn;
++    void *arg = t->arg;
++    delete t;
++    fn(arg, 0);
++    return nullptr;
++}
++extern "C" int kernel_thread_start(void (*fn)(void *, wait_result_t), void *arg, thread_t *out) {
++    pthread_t pt;
++    ThreadTrampoline *t = new ThreadTrampoline{fn, arg};
++    if (pthread_create(&pt, nullptr, thread_entry, t) != 0) { delete t; return -1; }
++    pthread_detach(pt);
++    *out = reinterpret_cast<thread_t>(1);
++    return KERN_SUCCESS;
++}
++extern "C" void thread_deallocate(thread_t) {}
++extern "C" thread_t current_thread(void) { return reinterpret_cast<thread_t>(1); }
++extern "C" void thread_terminate(thread_t) { pthread_exit(nullptr); }
++
++extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) { return kIOReturnSuccess; }
++extern "C" int armcpu_spi_mask(uint32_t, bool) { return kIOReturnSuccess; }
++extern "C" bool sm8550_apps_smmu_lock(void) { return true; }
++extern "C" void sm8550_apps_smmu_unlock(void) {}
++
++extern "C" bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) {
++    *reg = (*reg & ~clear) | set;
++    // Simulate GDSC PWR_ON (bit 31) and CBCR CLK_OFF (bit 31 = 0)
++    const uintptr_t addr = reinterpret_cast<uintptr_t>(reg);
++    const uintptr_t base = reinterpret_cast<uintptr_t>(gHw.gcc);
++    if (addr >= base && addr < base + sizeof gHw.gcc) {
++        const uint32_t off = (uint32_t)(addr - base);
++        if (off == 0x50018 || off == 0x39004) *reg |= 0x80000000u;
++        else *reg &= ~0x80000000u;
++    }
++    step_hw_sim();
++    return true;
++}
++
++extern "C" OSReturn OSKextLoadKextWithIdentifier(const char *) { return kOSReturnSuccess; }
++
++// Provide symbol expected by UsbProbe.cpp's __asm__("__GLOBAL__sub_I_QcomDwc3.cpp")
++extern "C" void qcom_dwc3_host_static_init(void) __asm__("__GLOBAL__sub_I_QcomDwc3.cpp");
++extern "C" void qcom_dwc3_host_static_init(void) {}
++
++void *OSMetaClass::preModLoad(const char *) { return reinterpret_cast<void *>(1); }
++int OSMetaClass::postModLoad(void *) { return 0; }
++
++// Map physical SM8550 addresses to gHw buffers and track IOMemoryMap refcounts under LSan!
++static void *resolve_pa(uint64_t pa, uint64_t bytes) {
++    (void)bytes;
++    if (pa == 0x100000) return gHw.gcc;
++    if (pa == 0x1fd5000) return gHw.tcsr;
++    if (pa == 0x088e3000) return gHw.eusb2;
++    if (pa == (0x0a6f8800ull & ~0xfffull)) return gHw.qscratch;
++    if (pa == 0x0a600000) return gHw.dwc3_core;
++    if (pa == 0x0a60c000) {
++        if (gHw.total_maps > 10) gHw.globals_mapped = true;
++        return gHw.dwc3_glob;
++    }
++    if (pa == 0xf100000) return gHw.tlmm;
++    if (pa == 0xa80000) return gHw.geni_se0;
++    if (pa == 0x088e8000) return gHw.qmp;
++    if (pa == 0x15000000) return gHw.smmu;
++    if (pa == 0x17a20000) return gHw.rsc;
++    if (pa == 0x81c60000) return gHw.cmd_db;
++    if (pa == 0xc400000) return gHw.spmi_core;
++    if (pa == 0xc42d000) return gHw.spmi_cnfg;
++    if (pa == 0xc440000) return gHw.spmi_obs;
++    if (pa == 0xc500000) return gHw.spmi_chn;
++    return nullptr;
++}
++
++IOMemoryMap::IOMemoryMap(void *v, uint64_t len) : va(reinterpret_cast<uint64_t>(v)), length(len) {
++    __atomic_fetch_add(&gHw.active_maps, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&gHw.total_maps, 1, __ATOMIC_RELAXED);
++}
++IOMemoryMap::~IOMemoryMap() {
++    __atomic_fetch_sub(&gHw.active_maps, 1, __ATOMIC_RELAXED);
++}
++
++IODeviceMemory *IODeviceMemory::withRange(uint64_t pa, uint64_t len) {
++    void *v = resolve_pa(pa, len);
++    if (!v) return nullptr;
++    return new IODeviceMemory(v, len);
++}
++IOMemoryMap *IODeviceMemory::map(IOOptionBits) {
++    return new IOMemoryMap(ptr, length);
++}
++
++IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::withOptions(IOOptionBits, size_t cap, size_t align) {
++    void *mem = nullptr;
++    if (posix_memalign(&mem, align < sizeof(void *) ? sizeof(void *) : align, cap) != 0) return nullptr;
++    memset(mem, 0, cap);
++    return new IOBufferMemoryDescriptor(mem, cap);
++}
++
++static IOService gPlatformService;
++static IOService gResourceService;
++static IOPMrootDomain gRootDomain;
++static IOPMInterestHandler gSleepHandler = nullptr;
++static IONotifier gNotifierInstance;
++
++IOService *IOService::getPlatform() { return &gPlatformService; }
++IOService *IOService::getResourceService() { return &gResourceService; }
++IOPMrootDomain *IOService::getPMRootDomain() { return &gRootDomain; }
++OSDictionary *IOService::serviceMatching(const char *) { return nullptr; }
++OSIterator *IOService::getMatchingServices(OSDictionary *) { return nullptr; }
++
++IONotifier *registerSleepWakeInterest(IOPMInterestHandler handler, void *, void *) {
++    gSleepHandler = handler;
++    gNotifierInstance.retain();
++    return &gNotifierInstance;
++}
++
++// AppleUSBXDCI & AppleUSBXHCI stub base behavior
++static int g_xdci_power_state = 0;
++static int g_xhci_started_instances = 0;
++bool AppleUSBXDCI::start(IOService *) { return true; }
++uint32_t AppleUSBXDCI::XDCI_DESIRED_POWER() { return 4; }
++IOReturn AppleUSBXDCI::XDCI_CONTROLLER_RESET() { return kIOReturnSuccess; }
++IOReturn IOService::changePowerStateTo(unsigned long state) {
++    g_xdci_power_state = (int)state;
++    if (state == 4) {
++        AppleUSBXDCI *xdci = dynamic_cast<AppleUSBXDCI *>(this);
++        if (xdci) {
++            xdci->XDCI_POWER_ON();
++            xdci->XDCI_CONTROLLER_RESET();
++        }
++    } else if (state == 0) {
++        AppleUSBXDCI *xdci = dynamic_cast<AppleUSBXDCI *>(this);
++        if (xdci) xdci->XDCI_POWER_OFF();
++    }
++    return kIOReturnSuccess;
++}
++bool AppleUSBXHCI::start(IOService *) {
++    __atomic_fetch_add(&g_xhci_started_instances, 1, __ATOMIC_RELEASE);
++    return true;
++}
++void IOService::detach(IOService *p) {
++    if (dynamic_cast<AppleUSBXHCI *>(this)) {
++        __atomic_fetch_sub(&g_xhci_started_instances, 1, __ATOMIC_RELEASE);
++    }
++    if (p && p->attachedChild == this) {
++        p->attachedChild = nullptr;
++        this->release();
++    }
++}
++bool IOService::terminate(IOOptionBits) {
++    if (strcmp(name_buf, "usb-host0") == 0) {
++        __atomic_store_n(&g_xhci_started_instances, 0, __ATOMIC_RELEASE);
++    }
++    if (attachedChild) {
++        IOService *c = attachedChild;
++        attachedChild = nullptr;
++        c->release();
++    }
++    return true;
++}
++
++// External declarations into QcomDwc3.cpp and UsbProbe.cpp
++extern "C" {
++extern volatile uint32_t native_usb_stats[54];
++void sheng_usb_probe(void);
++uint32_t qcom_ucsi_start(uint8_t *out);
++uint32_t qcom_ucsi_receive(const uint8_t *data, uint32_t length, uint8_t *out);
++uint32_t qcom_ucsi_request_data_host(uint8_t *out);
++int qcom_ucsi_data_host(void);
++int qcom_dwc3_set_role_mode(int mode);
++int qcom_dwc3_get_role_mode(void);
++unsigned qcom_dwc3_format_diag(char *buf, unsigned size);
++}
++
++// Simulated UCSI PPM helper driving real qcom_ucsi_start / qcom_ucsi_receive
++struct SimPpm {
++    uint32_t cci = 0;
++    uint32_t status = 0;
++    uint32_t pending = 0;
++    void drive(uint32_t n, uint8_t *out) {
++        uint8_t in[QCOM_UCSI_MAX_MESSAGE];
++        for (unsigned guard = 0; n && guard < 200; ++guard) {
++            if (ucsi_get32(out + 8) == kUcsiOpWrite) {
++                const uint64_t c = ucsi_get32(out + 12 + kUcsiOffControl) |
++                                   ((uint64_t)ucsi_get32(out + 12 + kUcsiOffControl + 4) << 32);
++                if (c == kUcsiReset) { cci = kUcsiCciResetComplete; pending = 0; }
++                else if ((c & 0xffu) == 0x05u) cci = kUcsiCciCommandComplete;
++                else if ((c & 0xffu) == 0x12u) cci = kUcsiCciCommandComplete;
++                else if (c == kUcsiDataHost) {
++                    cci = kUcsiCciCommandComplete;
++                    status = (status & ~(7u << 29)) | ((uint32_t)kUcsiPartnerUfp << 29);
++                } else if ((c & 0xffu) == 0x04u) {
++                    cci = kUcsiCciAckComplete;
++                    if (c & (1ull << 16)) { pending = 0; status &= ~(1u << 14); }
++                }
++                cci |= pending;
++                uint8_t ack[16] = {};
++                ucsi_put32(ack, QCOM_UCSI_OWNER);
++                ucsi_put32(ack + 4, 1);
++                ucsi_put32(ack + 8, kUcsiOpWrite);
++                n = qcom_ucsi_receive(ack, 16, out);
++            } else {
++                memset(in, 0, 16 + 48);
++                ucsi_put32(in, QCOM_UCSI_OWNER);
++                ucsi_put32(in + 4, 1);
++                ucsi_put32(in + 8, kUcsiOpRead);
++                ucsi_put32(in + 12 + kUcsiOffVersion, 0x0120);
++                ucsi_put32(in + 12 + kUcsiOffCci, cci | pending);
++                ucsi_put32(in + 12 + kUcsiOffMessageIn, status);
++                n = qcom_ucsi_receive(in, 16 + 48, out);
++            }
++        }
++    }
++    void notify_status(uint32_t new_status) {
++        status = new_status;
++        pending = 1u << 1;
++        uint8_t ind[12] = {}, out[QCOM_UCSI_MAX_MESSAGE] = {};
++        ucsi_put32(ind, QCOM_UCSI_OWNER);
++        ucsi_put32(ind + 4, 2);
++        ucsi_put32(ind + 8, kUcsiOpNotify);
++        drive(qcom_ucsi_receive(ind, sizeof ind, out), out);
++    }
++};
++
++static void wait_for_role(uint32_t expected_role, uint32_t min_changes) {
++    for (unsigned i = 0; i < 400; ++i) {
++        if ((native_usb_stats[44] & 0xffu) == expected_role && native_usb_stats[45] >= min_changes) return;
++        usleep(2000);
++    }
++    fprintf(stderr, "Timeout waiting for role=%u min_changes=%u (got role=%x changes=%u)\n",
++            expected_role, min_changes, native_usb_stats[44], native_usb_stats[45]);
++    exit(1);
++}
++
++int main(void) {
++    init_hw_model();
++    // Boot with TLMM GPIO 11 = 0 (normal cable orientation)
++    gHw.tlmm[(11 * 0x1000 + 4) / 4] = 0u;
++
++    sheng_usb_probe();
++    for (unsigned i = 0; i < 600 && native_usb_stats[0] != 12u; ++i) usleep(2000);
++    if (native_usb_stats[0] != 12u) {
++        fprintf(stderr, "bringUp/publish stopped at stage=%d retimer=%x pcs=%x\n",
++                (int)native_usb_stats[0], native_usb_stats[32], native_usb_stats[33]);
++    }
++    CHECK(native_usb_stats[0] == 12u);
++    CHECK(gSleepHandler != nullptr);
++    CHECK(gHw.ps5169_regs[0x40] == 0xc0u);
++    CHECK(gHw.qmp[0x1214 / 4] == 0x2u || gHw.qmp[0x10 / 4] == 0x2u || native_usb_stats[34] == 0u);
++    CHECK(gHw.qmp_reset_pulses == 1u && gHw.pipe_xo_parked_on_reset == 1u);
++    // Persistent maps at stage 12: gGcc, gTcsrMap, gPhy, gScratch, gSmmu, controller's map, gGlobals, gXhciRegs = 8 maps (0 leaked retimer/qmp/spmi/cmd_db maps!)
++    const int steady_maps = __atomic_load_n(&gHw.active_maps, __ATOMIC_ACQUIRE);
++    CHECK(steady_maps == 8);
++    wait_for_role(QUSB_ROLE_DEVICE, 1);
++
++    // Initialize UCSI with Mac DFP connected (reverse=0)
++    SimPpm ppm;
++    ppm.status = (1u << 19) | (1u << 21) | ((uint32_t)kUcsiPartnerDfp << 29);
++    uint8_t ucsi_out[QCOM_UCSI_MAX_MESSAGE] = {};
++    ppm.drive(qcom_ucsi_start(ucsi_out), ucsi_out);
++
++    // 1) Unplug Mac cable -> role NONE
++    uint32_t changes = native_usb_stats[45];
++    ppm.notify_status(0);
++    wait_for_role(QUSB_ROLE_NONE, changes + 1);
++
++    // 2) Flip Type-C cable 180 deg (TLMM GPIO 11 = 1) and plug back into Mac (same core role DEVICE!):
++    // Must re-init PS5169 to 0xd0, QMP with XO parked + PHYSoftRst held, AND pulse DWC3 GCTL.CORESOFTRESET!
++    const uint32_t resets_before_flip = gHw.gctl_soft_resets;
++    gHw.tlmm[(11 * 0x1000 + 4) / 4] = 1u;
++    changes = native_usb_stats[45];
++    ppm.notify_status((1u << 14) | (1u << 19) | (1u << 21) | ((uint32_t)kUcsiPartnerDfp << 29));
++    wait_for_role(QUSB_ROLE_DEVICE, changes + 1);
++    CHECK(gHw.ps5169_regs[0x40] == 0xd0u);
++    CHECK(native_usb_stats[34] == 1u);
++    CHECK(gHw.qmp_reset_pulses == 2u && gHw.pipe_xo_parked_on_reset == 2u);
++    CHECK(gHw.phy_softrst_held_on_hot_reset == 1u);
++    CHECK(gHw.gctl_soft_resets == resets_before_flip + 1u);
++    CHECK(__atomic_load_n(&gHw.active_maps, __ATOMIC_ACQUIRE) == steady_maps); // ZERO leaked IOMemoryMaps!
++
++    // 3) Transient PS5169 I2C NACK on flip back to reverse=0 in HOST mode -> UTMI fallback, then self-heal to 10 Gbps!
++    gHw.ps5169_present = false;
++    gHw.tlmm[(11 * 0x1000 + 4) / 4] = 0u;
++    changes = native_usb_stats[45];
++    ppm.notify_status((1u << 14) | (1u << 19) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29));
++    wait_for_role(QUSB_ROLE_HOST, changes + 1);
++    CHECK((gHw.qscratch[(0x800 + 0x8) / 4] & QUSB_QSCRATCH_UTMI_SEL) == QUSB_QSCRATCH_UTMI_SEL);
++    CHECK(__atomic_load_n(&g_xhci_started_instances, __ATOMIC_ACQUIRE) == 1);
++
++    // Unplug and re-plug with PS5169 responding again: self-heals to 10 Gbps SuperSpeed and clears UTMI mux!
++    changes = native_usb_stats[45];
++    ppm.notify_status(0);
++    wait_for_role(QUSB_ROLE_NONE, changes + 1);
++    gHw.ps5169_present = true;
++    changes = native_usb_stats[45];
++    ppm.notify_status((1u << 14) | (1u << 19) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29));
++    wait_for_role(QUSB_ROLE_HOST, changes + 1);
++    CHECK(gHw.ps5169_regs[0x40] == 0xc0u);
++    CHECK((gHw.qscratch[(0x800 + 0x8) / 4] & QUSB_QSCRATCH_UTMI_SEL) == 0u);
++    CHECK(__atomic_load_n(&gHw.active_maps, __ATOMIC_ACQUIRE) == steady_maps);
++
++    // 4) 4-lane DisplayPort Alt-Mode dock (CableUFP, alt_mode=1, usb=0):
++    // Keeps xHCI running on UTMI (USB 2.0 hub/HID) WITHOUT touching PS5169 0x40!
++    gHw.ps5169_regs[0x40] = 0x20u; // simulate DP-only retimer config
++    ppm.notify_status(0);
++    wait_for_role(QUSB_ROLE_NONE, native_usb_stats[45]);
++    changes = native_usb_stats[45];
++    ppm.notify_status((3u << 16) | (1u << 19) | ((uint32_t)kUcsiPartnerFlagAltMode << 21) |
++                      ((uint32_t)kUcsiPartnerCableUfp << 29));
++    wait_for_role(QUSB_ROLE_HOST, changes + 1);
++    CHECK(gHw.ps5169_regs[0x40] == 0x20u); // DP lanes untouched!
++    CHECK((gHw.qscratch[(0x800 + 0x8) / 4] & QUSB_QSCRATCH_UTMI_SEL) == QUSB_QSCRATCH_UTMI_SEL);
++    CHECK(__atomic_load_n(&g_xhci_started_instances, __ATOMIC_ACQUIRE) == 1);
++
++    // Unplug 4-lane DP dock and plug in Xiaomi 120W MiPPS wall brick (DFP, PD opmode=3, usb=0 -> SET_UOR -> UFP, usb=0, alt=0):
++    // Must stay in ROLE_NONE!
++    changes = native_usb_stats[45];
++    ppm.notify_status((3u << 16) | (1u << 19) | ((uint32_t)kUcsiPartnerDfp << 29));
++    wait_for_role(QUSB_ROLE_NONE, changes + 1);
++    ppm.drive(qcom_ucsi_request_data_host(ucsi_out), ucsi_out);
++    CHECK(qcom_ucsi_data_host() == 1);
++    usleep(10000);
++    CHECK((native_usb_stats[44] & 0xffu) == QUSB_ROLE_NONE);
++
++    // 5) Plug USB 3 SSD (UFP, usb=1, reverse=0) -> restores 10 Gbps SuperSpeed, then test IOPMrootDomain sleep/wake with asleep cable flip!
++    changes = native_usb_stats[45];
++    ppm.notify_status((1u << 14) | (1u << 19) | (1u << 21) | ((uint32_t)kUcsiPartnerUfp << 29));
++    wait_for_role(QUSB_ROLE_HOST, changes + 1);
++    CHECK(gHw.ps5169_regs[0x40] == 0xc0u);
++    CHECK((gHw.qscratch[(0x800 + 0x8) / 4] & QUSB_QSCRATCH_UTMI_SEL) == 0u);
++
++    changes = native_usb_stats[45];
++    CHECK(gSleepHandler(nullptr, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, 0) == kIOReturnSuccess);
++    // Flip cable orientation GPIO 0 -> 1 while asleep!
++    gHw.tlmm[(11 * 0x1000 + 4) / 4] = 1u;
++    usleep(10000);
++    CHECK(native_usb_stats[45] == changes); // frozen while asleep!
++    CHECK(gSleepHandler(nullptr, nullptr, kIOMessageSystemHasPoweredOn, nullptr, nullptr, 0) == kIOReturnSuccess);
++    wait_for_role(QUSB_ROLE_HOST, changes + 1);
++    CHECK(gHw.ps5169_regs[0x40] == 0xd0u); // re-programmed to reverse=1 on wake!
++
++    // 6) Verify runtime role control & diagnostic string output
++    char diag[256] = {};
++    const unsigned diag_len = qcom_dwc3_format_diag(diag, sizeof diag);
++    CHECK(diag_len > 80 && strstr(diag, "role=host(auto) spd=ss-10g rev=1") != nullptr);
++    CHECK(strstr(diag, "slp=1/1/1") != nullptr);
++
++    CHECK(qcom_dwc3_set_role_mode(99) == 22);
++    changes = native_usb_stats[45];
++    CHECK(qcom_dwc3_set_role_mode(QUSB_MODE_NONE) == 0 && qcom_dwc3_get_role_mode() == QUSB_MODE_NONE);
++    wait_for_role(QUSB_ROLE_NONE, changes + 1);
++    CHECK(__atomic_load_n(&gHw.active_maps, __ATOMIC_ACQUIRE) == steady_maps);
++
++    printf("PASS usb_dwc3_sim_host: %u checks (qmp_resets=%u xo_parked=%u phy_softrst=%u gctl_resets=%u maps=%d)\n",
++           g_checks, gHw.qmp_reset_pulses, gHw.pipe_xo_parked_on_reset,
++           gHw.phy_softrst_held_on_hot_reset, gHw.gctl_soft_resets, steady_maps);
++    return 0;
++}
+diff --git a/package/tests/usb_typec_host.c b/package/tests/usb_typec_host.c
+new file mode 100644
+index 0000000..1144ba6
+--- /dev/null
++++ b/package/tests/usb_typec_host.c
+@@ -0,0 +1,268 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent
++ * Host unit tests for QcomUsbPolicy.h and QcomUcsi.h:
++ * - UCSI partner / DisplayPort Alt-Mode / MiPPS SET_UOR / pre-UCSI VBUS role resolution
++ * - Live 180-deg Type-C orientation flip planning & same-role core soft-reset resync
++ * - Transient boot/hot-plug SuperSpeed failure self-healing and QSCRATCH PIPE3 <-> UTMI glitch-free clock mux
++ * - 4-lane DisplayPort Alt-Mode USB 2.0 host preservation & PS5169/QMP lane protection
++ * - Platform sleep quiesce & post-wake orientation-flip / reconnect / xHCI HSE|HCE fault rebounce
++ * - Freestanding bounded diagnostic string formatting across all buffer capacities. */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "../../drivers/QcomDwc3/QcomUcsi.h"
++#include "../../drivers/QcomDwc3/QcomUsbPolicy.h"
++
++static unsigned g_checks = 0;
++#define CHECK(cond)                                                                 \
++    do {                                                                            \
++        if (!(cond)) {                                                              \
++            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);         \
++            exit(1);                                                                \
++        }                                                                           \
++        ++g_checks;                                                                 \
++    } while (0)
++
++static void test_role_resolution(void) {
++    struct QusbPolicyState p;
++    qusb_policy_init(&p);
++    CHECK(p.role_mode == QUSB_MODE_AUTO);
++
++    /* Mode validation bounds. */
++    CHECK(!qusb_mode_valid(-2));
++    CHECK(qusb_mode_valid(QUSB_MODE_AUTO));
++    CHECK(qusb_mode_valid(QUSB_MODE_NONE));
++    CHECK(qusb_mode_valid(QUSB_MODE_DEVICE));
++    CHECK(qusb_mode_valid(QUSB_MODE_HOST));
++    CHECK(!qusb_mode_valid(3));
++
++    /* Pre-UCSI fallback follows VBUS online. */
++    CHECK(qusb_resolve_role(&p, 0, -1, 0, 0, 0, 0, 0) == QUSB_ROLE_NONE);
++    CHECK(qusb_resolve_role(&p, 0, 0, 0, 0, 0, 0, 0) == QUSB_ROLE_NONE);
++    CHECK(qusb_resolve_role(&p, 0, 1, 0, 0, 0, 0, 0) == QUSB_ROLE_DEVICE);
++
++    /* UCSI DFP: Mac/PC USB host (usb=1) -> DEVICE; USB-PD wall charger (usb=0) -> NONE. */
++    CHECK(qusb_resolve_role(&p, 0, 1, 1, 1, kUcsiPartnerDfp, 1, 0) == QUSB_ROLE_DEVICE);
++    CHECK(qusb_resolve_role(&p, 0, 1, 1, 1, kUcsiPartnerDfp, 0, 0) == QUSB_ROLE_NONE);
++
++    /* UCSI UFP / CableUFP:
++     * 1) Standard USB peripheral / hub (usb=1, alt=0) -> HOST + SuperSpeed wanted.
++     * 2) 2-lane DP Alt-Mode + 2-lane USB3 dock (usb=1, alt=1) -> HOST + SuperSpeed wanted.
++     * 3) 4-lane DP Alt-Mode dock / monitor with USB 2.0 hub/HID/Billboard (usb=0, alt=1) -> HOST + UTMI hold!
++     * 4) Xiaomi MiPPS wall brick after SET_UOR data-role swap (partner=UFP, usb=0, alt=0) -> NONE (no spurious xHCI!). */
++    CHECK(qusb_resolve_role(&p, 0, 0, 1, 1, kUcsiPartnerUfp, 1, 0) == QUSB_ROLE_HOST);
++    CHECK(qusb_wants_superspeed(&p, 1, 1, 1, 0) == 1);
++
++    CHECK(qusb_resolve_role(&p, 0, 1, 1, 1, kUcsiPartnerCableUfp, 1, 1) == QUSB_ROLE_HOST);
++    CHECK(qusb_wants_superspeed(&p, 1, 1, 1, 1) == 1);
++
++    CHECK(qusb_resolve_role(&p, 0, 1, 1, 1, kUcsiPartnerUfp, 0, 1) == QUSB_ROLE_HOST);
++    CHECK(qusb_resolve_role(&p, 0, 1, 1, 1, kUcsiPartnerCableUfp, 0, 1) == QUSB_ROLE_HOST);
++    CHECK(qusb_wants_superspeed(&p, 1, 1, 0, 1) == 0);
++
++    CHECK(qusb_resolve_role(&p, 0, 1, 1, 1, kUcsiPartnerUfp, 0, 0) == QUSB_ROLE_NONE);
++
++    /* Audio accessory with USB data vs pure analog accessory, and disconnected cable. */
++    CHECK(qusb_resolve_role(&p, 0, 0, 1, 1, kUcsiPartnerAudio, 1, 0) == QUSB_ROLE_HOST);
++    CHECK(qusb_resolve_role(&p, 0, 0, 1, 1, kUcsiPartnerAudio, 0, 0) == QUSB_ROLE_NONE);
++    CHECK(qusb_resolve_role(&p, 0, 1, 1, 0, kUcsiPartnerUfp, 1, 1) == QUSB_ROLE_NONE);
++
++    /* Runtime role overrides (-1..2) and unattended boot force-host priority. */
++    p.role_mode = QUSB_MODE_HOST;
++    CHECK(qusb_resolve_role(&p, 0, 0, 1, 0, 0, 0, 0) == QUSB_ROLE_HOST);
++    CHECK(qusb_wants_superspeed(&p, 1, 1, 0, 1) == 1); /* explicit host override forces full USB3 attempt */
++    p.role_mode = QUSB_MODE_DEVICE;
++    CHECK(qusb_resolve_role(&p, 0, 0, 1, 1, kUcsiPartnerUfp, 1, 0) == QUSB_ROLE_DEVICE);
++    p.role_mode = QUSB_MODE_NONE;
++    CHECK(qusb_resolve_role(&p, 0, 1, 1, 1, kUcsiPartnerDfp, 1, 0) == QUSB_ROLE_NONE);
++    CHECK(qusb_resolve_role(&p, 1, 1, 1, 1, kUcsiPartnerDfp, 1, 0) == QUSB_ROLE_HOST);
++}
++
++static void test_orientation_flips_and_self_recovery(void) {
++    struct QusbPolicyState p;
++    qusb_policy_init(&p);
++
++    /* Scenario A: Boot succeeds in normal orientation (reverse=0). */
++    qusb_policy_record_boot_phy(&p, 1, 0);
++    CHECK(p.ss_active == 1 && p.utmi_selected == 0 && p.applied_reverse == 0 && p.ss_ever_up == 1);
++
++    /* Plug in normal orientation (reverse=0) in DEVICE role (core already DEVICE): no PHY reinit needed. */
++    struct QusbPhyPlan plan = qusb_plan_enter_role(&p, QUSB_ROLE_DEVICE, 0, 1, 1, 1, 0);
++    CHECK(plan.phy_op == QUSB_PHY_KEEP && plan.force_core_reset == 0);
++    struct QusbPhyCommit commit = qusb_commit_phy_result(&p, &plan, 1, 1);
++    CHECK(commit.select_utmi == 0 && commit.select_pipe == 0 && commit.force_core_reset == 0);
++    CHECK(p.orientation_flips == 0 && p.ss_reinits == 0 && p.core_resyncs == 0);
++
++    /* Unplug from Mac, flip plug 180 deg (reverse=1), plug back into Mac (same core role = DEVICE!):
++     * MUST reinit PS5169+QMP for reverse=1 AND force DWC3 GCTL core soft-reset! */
++    plan = qusb_plan_enter_role(&p, QUSB_ROLE_DEVICE, 1, 1, 1, 1, 0);
++    CHECK(plan.phy_op == QUSB_PHY_REINIT_SS && plan.target_reverse == 1 && plan.force_core_reset == 1);
++    commit = qusb_commit_phy_result(&p, &plan, 1, /*same_core_role=*/1);
++    CHECK(commit.force_core_reset == 1 && commit.select_utmi == 0 && commit.select_pipe == 0);
++    CHECK(p.applied_reverse == 1 && p.ss_active == 1);
++    CHECK(p.orientation_flips == 1 && p.ss_reinits == 1 && p.core_resyncs == 1 && p.ss_recoveries == 0);
++
++    /* Scenario B: Transient bouncy insertion causes PS5169 I2C NACK (ss_init_ok=0) on flip back to reverse=0:
++     * falls back cleanly to UTMI (480 Mbps), then self-heals to 10 Gbps SuperSpeed + PIPE3 mux on next clean plug! */
++    plan = qusb_plan_enter_role(&p, QUSB_ROLE_HOST, 0, 1, 1, 1, 0);
++    CHECK(plan.phy_op == QUSB_PHY_REINIT_SS && plan.target_reverse == 0);
++    commit = qusb_commit_phy_result(&p, &plan, /*ss_init_ok=*/0, /*same_core_role=*/0);
++    CHECK(commit.select_utmi == 1 && commit.select_pipe == 0 && commit.force_core_reset == 1);
++    CHECK(p.ss_active == 0 && p.utmi_selected == 1 && p.ss_fallbacks == 1);
++
++    /* Next plug (even in reverse=1 or reverse=0): because !p.ss_active, it retries SuperSpeed and restores PIPE3 clock! */
++    plan = qusb_plan_enter_role(&p, QUSB_ROLE_HOST, 0, 1, 1, 1, 0);
++    CHECK(plan.phy_op == QUSB_PHY_REINIT_SS && plan.target_reverse == 0);
++    commit = qusb_commit_phy_result(&p, &plan, /*ss_init_ok=*/1, /*same_core_role=*/1);
++    CHECK(commit.select_pipe == 1 && commit.select_utmi == 0 && commit.force_core_reset == 1);
++    CHECK(p.ss_active == 1 && p.utmi_selected == 0 && p.applied_reverse == 0);
++    CHECK(p.ss_recoveries == 1 && p.core_resyncs == 2);
++
++    /* Scenario C: Boot SuperSpeed failed (ss_ok=0 at boot), later hot-plug self-heals to 10 Gbps! */
++    qusb_policy_init(&p);
++    qusb_policy_record_boot_phy(&p, 0, 0);
++    CHECK(p.ss_active == 0 && p.utmi_selected == 1 && p.ss_fallbacks == 1 && p.ss_ever_up == 0);
++    plan = qusb_plan_enter_role(&p, QUSB_ROLE_DEVICE, 1, 1, 1, 1, 0);
++    CHECK(plan.phy_op == QUSB_PHY_REINIT_SS && plan.target_reverse == 1);
++    commit = qusb_commit_phy_result(&p, &plan, 1, 1);
++    CHECK(commit.select_pipe == 1 && commit.select_utmi == 0 && commit.force_core_reset == 1);
++    CHECK(p.ss_active == 1 && p.ss_ever_up == 1 && p.applied_reverse == 1 && p.ss_recoveries == 1);
++}
++
++static void test_dp_altmode_lane_protection_and_usb3_restore(void) {
++    struct QusbPolicyState p;
++    qusb_policy_init(&p);
++    qusb_policy_record_boot_phy(&p, 1, 0);
++
++    /* Plugging a 4-lane DisplayPort Alt-Mode dock (alt_mode=1, usb=0):
++     * Must NOT touch PS5169/QMP (QUSB_PHY_HOLD_DP_ALT_UTMI), must switch DWC3 to UTMI (eUSB2 480 Mbps),
++     * and must resync DWC3 core if role matched! */
++    struct QusbPhyPlan plan = qusb_plan_enter_role(&p, QUSB_ROLE_HOST, 1, 1, 1, /*usb=*/0, /*alt=*/1);
++    CHECK(plan.phy_op == QUSB_PHY_HOLD_DP_ALT_UTMI && plan.need_utmi_mux == 1 && plan.force_core_reset == 1);
++    struct QusbPhyCommit commit = qusb_commit_phy_result(&p, &plan, 0, /*same_core_role=*/0);
++    CHECK(commit.select_utmi == 1 && commit.select_pipe == 0 && commit.force_core_reset == 1);
++    CHECK(p.dp_alt_utmi_hold == 1 && p.ss_active == 0 && p.utmi_selected == 1 && p.altmode_holds == 1);
++    CHECK(p.applied_reverse == 0); /* PS5169/QMP were untouched */
++
++    /* Unplugging the 4-lane DP dock and plugging a USB 3 SSD (usb=1, alt=0, reverse=0):
++     * Must re-init SuperSpeed, switch QSCRATCH back from UTMI to PIPE3, and clear dp_alt_utmi_hold! */
++    plan = qusb_plan_enter_role(&p, QUSB_ROLE_HOST, 0, 1, 1, /*usb=*/1, /*alt=*/0);
++    CHECK(plan.phy_op == QUSB_PHY_REINIT_SS);
++    commit = qusb_commit_phy_result(&p, &plan, 1, /*same_core_role=*/1);
++    CHECK(commit.select_pipe == 1 && commit.select_utmi == 0 && commit.force_core_reset == 1);
++    CHECK(p.dp_alt_utmi_hold == 0 && p.ss_active == 1 && p.utmi_selected == 0 && p.ss_recoveries == 1);
++}
++
++static void test_qscratch_clock_mux_and_sleep_wake(void) {
++    /* Glitch-free QSCRATCH_GENERAL_CFG (+0x08) clock mux steps. */
++    uint32_t steps[3] = {0};
++    qusb_qscratch_clock_steps(0x00000020u, /*utmi=*/1, steps);
++    CHECK(steps[0] == (0x20u | QUSB_QSCRATCH_CLK_DIS));
++    CHECK(steps[1] == (0x20u | QUSB_QSCRATCH_CLK_DIS | QUSB_QSCRATCH_UTMI_SEL));
++    CHECK(steps[2] == (0x20u | QUSB_QSCRATCH_UTMI_SEL));
++
++    uint32_t back[3] = {0};
++    qusb_qscratch_clock_steps(steps[2], /*utmi=*/0, back);
++    CHECK(back[0] == (0x20u | QUSB_QSCRATCH_UTMI_SEL | QUSB_QSCRATCH_CLK_DIS));
++    CHECK(back[1] == (0x20u | QUSB_QSCRATCH_CLK_DIS));
++    CHECK(back[2] == 0x20u);
++
++    /* Platform sleep/wake policy checks. */
++    struct QusbPolicyState p;
++    qusb_policy_init(&p);
++    qusb_policy_record_boot_phy(&p, 1, 0);
++
++    /* 1) Normal sleep/wake with unchanged orientation, unchanged UCSI generation, and normal xHCI HCHalted (bit 0): NO rebounce! */
++    qusb_policy_sleep_enter(&p, 5);
++    CHECK(p.sleeping == 1 && p.sleep_entries == 1);
++    CHECK(qusb_policy_wake_check(&p, QUSB_ROLE_HOST, QUSB_ROLE_HOST, /*rev=*/0, /*gen=*/5, /*wants_ss=*/1, QUSB_XHCI_STS_HCH) == 0);
++    CHECK(p.sleeping == 0 && p.wake_resumes == 1 && p.wake_rebounce == 0 && p.wake_rebounces == 0);
++
++    /* 2) User flips USB-C cable 180 deg while tablet is asleep (rev 0 -> 1, same role): MUST rebounce! */
++    qusb_policy_sleep_enter(&p, 5);
++    CHECK(qusb_policy_wake_check(&p, QUSB_ROLE_DEVICE, QUSB_ROLE_DEVICE, /*rev=*/1, /*gen=*/5, /*wants_ss=*/1, 0) == 1);
++    CHECK(p.wake_rebounce == 1 && p.wake_rebounces == 1);
++    p.wake_rebounce = 0;
++
++    /* 3) UCSI connection generation bumped while asleep (coalesced unplug/replug): MUST rebounce! */
++    qusb_policy_sleep_enter(&p, 5);
++    CHECK(qusb_policy_wake_check(&p, QUSB_ROLE_HOST, QUSB_ROLE_HOST, /*rev=*/0, /*gen=*/6, /*wants_ss=*/1, 0) == 1);
++    CHECK(p.wake_rebounce == 1 && p.wake_rebounces == 2);
++    p.wake_rebounce = 0;
++
++    /* 4) xHCI latched Host System Error (HSE) or Host Controller Error (HCE) across sleep: MUST rebounce! */
++    qusb_policy_sleep_enter(&p, 6);
++    CHECK(qusb_policy_wake_check(&p, QUSB_ROLE_HOST, QUSB_ROLE_HOST, /*rev=*/0, /*gen=*/6, /*wants_ss=*/1, QUSB_XHCI_STS_HSE) == 1);
++    CHECK(p.wake_rebounce == 1 && p.wake_rebounces == 3);
++}
++
++static void test_diag_formatter_bounds(void) {
++    struct QusbDiagSnapshot s;
++    memset(&s, 0, sizeof s);
++    s.stage = 12;
++    s.applied_role = QUSB_ROLE_HOST;
++    s.wanted_role = QUSB_ROLE_HOST;
++    s.core_role = QUSB_ROLE_HOST;
++    s.role_mode = QUSB_MODE_AUTO;
++    s.ss_active = 1;
++    s.applied_reverse = 1;
++    s.ucsi_state = 9;
++    s.ucsi_connected = 1;
++    s.ucsi_partner = kUcsiPartnerUfp;
++    s.ucsi_usb = 1;
++    s.ucsi_alt_mode = 0;
++    s.ucsi_pwr_opmode = 3;
++    s.ucsi_pwr_direction = 1;
++    s.ucsi_generation = 4;
++    s.orientation_flips = 2;
++    s.ss_reinits = 3;
++    s.ss_recoveries = 1;
++    s.ss_fallbacks = 1;
++    s.core_resyncs = 2;
++    s.altmode_holds = 1;
++    s.xhci_devices = 2;
++    s.xhci_last_vid_pid = 0x0bda8153u;
++    s.sleep_entries = 3;
++    s.wake_resumes = 3;
++    s.wake_rebounces = 1;
++
++    char full[256];
++    const unsigned len = qusb_format_diag(&s, full, sizeof full);
++    CHECK(len > 80 && len < 184 && strlen(full) == len);
++    CHECK(strstr(full, "st=12 role=host(auto) spd=ss-10g rev=1 flips=2 reinit=3 rec=1 fb=1 resync=2") != NULL);
++    CHECK(strstr(full, "ucsi=9/ufp usb=1 alt=0 op=3 dir=1 gen=4 hold=1 dev=2 last=0bda:8153 slp=3/3/1") != NULL);
++
++    /* Negative stage & 4-lane DP Alt-Mode label & truncation safety across every buffer size 0..200. */
++    s.stage = -16;
++    s.ss_active = 0;
++    s.dp_alt_utmi_hold = 1;
++    s.ucsi_partner = kUcsiPartnerCableUfp;
++    s.ucsi_usb = 0;
++    s.ucsi_alt_mode = 1;
++    const unsigned len2 = qusb_format_diag(&s, full, sizeof full);
++    CHECK(len2 > 80 && strstr(full, "st=-16") != NULL && strstr(full, "spd=dp4-hs") != NULL);
++    CHECK(strstr(full, "ucsi=9/cable-ufp usb=0 alt=1") != NULL);
++
++    CHECK(qusb_format_diag(&s, NULL, 64) == 0);
++    CHECK(qusb_format_diag(&s, full, 0) == 0);
++    CHECK(qusb_format_diag(&s, full, 1) == 0);
++    for (unsigned cap = 2; cap <= 200; ++cap) {
++        char guard[208];
++        memset(guard, 0x5a, sizeof guard);
++        const unsigned n = qusb_format_diag(&s, guard, cap);
++        CHECK(n < cap);
++        CHECK(guard[n] == '\0');
++        CHECK((uint8_t)guard[cap] == 0x5au);
++    }
++}
++
++int main(void) {
++    test_role_resolution();
++    test_orientation_flips_and_self_recovery();
++    test_dp_altmode_lane_protection_and_usb3_restore();
++    test_qscratch_clock_mux_and_sleep_wake();
++    test_diag_formatter_bounds();
++    printf("PASS usb_typec_host: %u checks\n", g_checks);
++    return 0;
++}
+diff --git a/scripts/build-gop-legacy-display-27.py b/scripts/build-gop-legacy-display-27.py
+index 925faea..2256556 100644
+--- a/scripts/build-gop-legacy-display-27.py
++++ b/scripts/build-gop-legacy-display-27.py
+@@ -532,7 +532,7 @@ USE_UPSTREAM_QCOM_DEVAUTH = False
+ board_objects = []
+ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
+                     *([('WifiAwdl', ('-I', str(WIFI / 'include')))] if MACOS else []),
+-                    ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
++                    ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(WIFI / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
+                     ('AdspProbe', ()), ('AudioProbe', ()),
+                     ('BacklightProbe', ()), ('DisplayTimingProbe', ()), ('ShengDisplayStandby', ()), ('ShengPanelPower', ()), ('BatteryProbe', ()), ('KeyboardProbe', ()),
+                     *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()), ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ()),
+@@ -918,7 +918,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
+            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
+ sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuLlcc.h')]
+-sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
++sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothCoexSleep.h', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
+ sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengGpr.c', 'ShengGpr.h',
+             'ShengAudioStream.h', 'ShengAudioOob.h', 'ShengCs35l43.c', 'ShengCs35l43.h',
+             'ShengCs35Halo.c', 'ShengCs35Halo.h', 'ShengStockAudio.h')]
+@@ -952,7 +952,9 @@ sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py
+ sources += [Path(item['path']) for item in stock_report['inputs']]
+ if stock_manifest:
+     sources += [Path(stock_manifest).resolve()]
+-sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
++sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h',
++            *([USB / 'QcomUsbPolicy.h'] if (USB / 'QcomUsbPolicy.h').is_file() else []),
++            ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
+ 
+ 
+ def source_name(path):
+diff --git a/scripts/check-bluetooth-coex-sleep-host.py b/scripts/check-bluetooth-coex-sleep-host.py
+new file mode 100644
+index 0000000..570d58b
+--- /dev/null
++++ b/scripts/check-bluetooth-coex-sleep-host.py
+@@ -0,0 +1,255 @@
++#!/usr/bin/env python3
++"""Host tests of BluetoothCoexSleep.h, extracted production BootDiagExport.c / BootLog.c hooks, and QcaBluetooth coex."""
++import os
++import platform
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'package'
++QCA_BT = ROOT / 'drivers/QcaBluetooth'
++CC = os.environ.get('CC', 'cc')
++CXX = os.environ.get('CXX', 'c++')
++
++arch = platform.machine().lower()
++no_fp_flags = (['-mgeneral-regs-only'] if arch in ('aarch64', 'arm64')
++               else ['-mno-sse', '-mno-sse2', '-mno-mmx', '-mno-80387'] if arch in ('x86_64', 'amd64')
++               else [])
++
++
++def build_sysctl_tu_c() -> str:
++    export_src = (PACKAGE / 'BootDiagExport.c').read_text()
++    start = export_src.index('// Runtime Bluetooth 2.4 GHz Wi-Fi/AWDL coexistence policy')
++    diag_decl = export_src.index('SYSCTL_PROC(_kern, OID_AUTO, unixnu_bt_coex_diag,', start)
++    end = export_src.index(';\n', diag_decl) + 2
++    edit_src = export_src[start:end].replace('__attribute__((weak_import))', '__attribute__((weak))')
++
++    return r'''
++#include <errno.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++struct sysctl_oid { int unused; };
++struct sysctl_req { const void *oldptr; size_t oldlen; const void *newptr; size_t newlen; };
++#define CTLTYPE_INT 2u
++#define CTLTYPE_STRING 3u
++#define CTLFLAG_RD 0x80000000u
++#define CTLFLAG_RW 0x60000000u
++#define CTLFLAG_ANYBODY 0x10000000u
++#define CTLFLAG_LOCKED 0x00800000u
++#define OID_AUTO (-1)
++#define SYSCTL_HANDLER_ARGS (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++
++char host_out[512];
++size_t host_out_len;
++static int host_sysctl_out(struct sysctl_req *req, const void *data, size_t len) {
++    if (len > sizeof host_out) return EOVERFLOW;
++    memcpy(host_out, data, len);
++    host_out_len = len;
++    req->oldptr = host_out;
++    req->oldlen = len;
++    return 0;
++}
++static int sysctl_handle_int(struct sysctl_oid *oidp, int *valp, int arg2, struct sysctl_req *req) {
++    (void)oidp; (void)arg2;
++    if (req->oldptr) *(int *)(uintptr_t)req->oldptr = *valp;
++    if (req->newptr) {
++        if (req->newlen != sizeof(int)) return EINVAL;
++        *valp = *(const int *)req->newptr;
++    }
++    return 0;
++}
++#define SYSCTL_OUT(req, data, len) host_sysctl_out((req), (data), (len))
++#define JOIN2(a, b) a##b
++#define JOIN(a, b) JOIN2(a, b)
++#define SYSCTL_PROC(_a, _b, _c, flags, _e, _f, handler, _g, desc) \
++    int (*const JOIN(h_, _c))(struct sysctl_oid *, void *, int, struct sysctl_req *) = handler; \
++    const unsigned JOIN(f_, _c) = (flags); \
++    const char *const JOIN(d_, _c) = (desc)
++
++''' + edit_src + '\n'
++
++
++def build_integration_c() -> str:
++    bootlog_src = (PACKAGE / 'BootLog.c').read_text()
++    bl_start = bootlog_src.index('if(&sheng_bt_coex_diag) {')
++    bl_end = bootlog_src.index('    }\n    if(&native_bluetooth_boot_state', bl_start) + len('    }\n')
++    bootlog_block = bootlog_src[bl_start:bl_end].replace('&sheng_bt_coex_diag', '1')
++
++    return r'''
++#include <assert.h>
++#include <errno.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include "BluetoothCoexSleep.h"
++
++struct sysctl_oid { int unused; };
++struct sysctl_req { const void *oldptr; size_t oldlen; const void *newptr; size_t newlen; };
++#define CTLTYPE_INT 2u
++#define CTLTYPE_STRING 3u
++#define CTLFLAG_RD 0x80000000u
++#define CTLFLAG_RW 0x60000000u
++#define CTLFLAG_ANYBODY 0x10000000u
++#define CTLFLAG_LOCKED 0x00800000u
++
++extern char host_out[512];
++extern size_t host_out_len;
++extern int (*const h_unixnu_bt_coex)(struct sysctl_oid *, void *, int, struct sysctl_req *);
++extern int (*const h_unixnu_bt_coex_diag)(struct sysctl_oid *, void *, int, struct sysctl_req *);
++extern const unsigned f_unixnu_bt_coex, f_unixnu_bt_coex_diag;
++extern const char *const d_unixnu_bt_coex, *const d_unixnu_bt_coex_diag;
++
++static int sim_ready;
++static ShengBtCoexPolicy sim_coex;
++static ShengBtSleepPolicy sim_sleep;
++
++int sheng_bt_coex_ctl(int set, int value) {
++    if (!sim_ready) return -99;
++    if (!set) return sim_coex.mode;
++    if (sheng_bt_coex_set_mode(&sim_coex, value) < 0) return -99;
++    return value;
++}
++size_t sheng_bt_coex_diag(char *out, size_t capacity) {
++    if (!sim_ready) return 0;
++    ShengBtCoexSleepSnapshot snap = {
++        .mode = sim_coex.mode, .active = sim_coex.active, .awdl_active = sim_coex.awdl_active,
++        .wifi_2g_active = sim_coex.wifi_2g_active, .wifi_freq_mhz = sim_coex.wifi_freq_mhz,
++        .activations = sim_coex.activations, .deactivations = sim_coex.deactivations,
++        .coex_clamps = 5, .coex_restores = 4, .asleep = sim_sleep.asleep,
++        .sleeps = sim_sleep.sleeps, .wakes = sim_sleep.wakes, .quiesced = sim_sleep.quiesced,
++        .quiesce_busy = sim_sleep.quiesce_busy, .wake_resumes = sim_sleep.wake_resumes,
++        .close_grace_extensions = sim_sleep.close_grace_extensions
++    };
++    return sheng_bt_coex_sleep_diag_text(&snap, out, capacity);
++}
++
++static size_t put(char *out, size_t at, size_t cap, const char *row, size_t row_cap) {
++    (void)row_cap;
++    const size_t n = strlen(row);
++    assert(at + n + 2 < cap);
++    memcpy(out + at, row, n);
++    at += n;
++    out[at++] = '\n';
++    out[at] = '\0';
++    return at;
++}
++
++int main(void) {
++    unsigned checks = 0;
++    #define CHK(x) do { if (!(x)) { fprintf(stderr, "bt_integ:%d: FAIL %s\n", __LINE__, #x); return 1; } ++checks; } while (0)
++
++    CHK(f_unixnu_bt_coex == (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED) && d_unixnu_bt_coex[0] != '\0');
++    CHK(f_unixnu_bt_coex_diag == (CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED) && d_unixnu_bt_coex_diag[0] != '\0');
++
++    struct sysctl_req req = {0};
++    CHK(h_unixnu_bt_coex(0, 0, 0, &req) == ENOENT);
++    CHK(h_unixnu_bt_coex_diag(0, 0, 0, &req) == ENOENT);
++
++    sim_ready = 1;
++    sheng_bt_coex_init(&sim_coex, SHENG_BT_COEX_AUTO, SHENG_BT_COEX_HOLD_NS);
++    sheng_bt_sleep_init(&sim_sleep);
++    int changed = 0;
++    CHK(sheng_bt_coex_evaluate(&sim_coex, 1, 6u, 2437u, 1000000000ULL, &changed) == 1 && changed == 1);
++
++    int cur = 99;
++    req = (struct sysctl_req){ .oldptr = &cur, .oldlen = sizeof cur };
++    CHK(h_unixnu_bt_coex(0, 0, 0, &req) == 0 && cur == -1);
++
++    int bad = -2;
++    req = (struct sysctl_req){ .oldptr = &cur, .oldlen = sizeof cur, .newptr = &bad, .newlen = sizeof bad };
++    CHK(h_unixnu_bt_coex(0, 0, 0, &req) == EINVAL && sim_coex.mode == -1);
++
++    int force_on = 1;
++    req = (struct sysctl_req){ .oldptr = &cur, .oldlen = sizeof cur, .newptr = &force_on, .newlen = sizeof force_on };
++    CHK(h_unixnu_bt_coex(0, 0, 0, &req) == 0 && sim_coex.mode == 1);
++
++    req = (struct sysctl_req){0};
++    CHK(h_unixnu_bt_coex_diag(0, 0, 0, &req) == 0);
++    CHK(host_out_len > 50u && host_out[host_out_len - 1] == '\0' && strlen(host_out) + 1u == host_out_len);
++    CHK(strstr(host_out, "coex=1 mode=on awdl=1 wifi2g=1 freq=2437 ") == host_out);
++
++    char out[512] = {0}, row[300] = {0};
++    size_t at = 0, cap = sizeof out;
++    ''' + bootlog_block + r'''
++    CHK(strstr(out, "[bluetooth coex] coex=1 mode=on awdl=1 wifi2g=1 freq=2437 ") == out);
++
++    printf("PASS bluetooth_integration: %u checks\n", checks);
++    return 0;
++}
++'''
++
++
++UNLINKED_C = r'''
++#include <errno.h>
++#include <stddef.h>
++struct sysctl_oid { int unused; };
++struct sysctl_req { const void *oldptr; size_t oldlen; const void *newptr; size_t newlen; };
++extern int (*const h_unixnu_bt_coex)(struct sysctl_oid *, void *, int, struct sysctl_req *);
++extern int (*const h_unixnu_bt_coex_diag)(struct sysctl_oid *, void *, int, struct sysctl_req *);
++int main(void) {
++    struct sysctl_req req = {0};
++    if (h_unixnu_bt_coex(0, 0, 0, &req) != ENOTSUP) return 1;
++    if (h_unixnu_bt_coex_diag(0, 0, 0, &req) != ENOTSUP) return 2;
++    return 0;
++}
++'''
++
++with tempfile.TemporaryDirectory() as tmp:
++    # 1. Verify BluetoothCoexSleep.h compiles cleanly in both C11 and C++17 with hardware FP/SIMD disabled.
++    if no_fp_flags:
++        nofp_c = Path(tmp) / 'bt_nofp.c'
++        nofp_c.write_text('#include "BluetoothCoexSleep.h"\nint bt_nofp_anchor(void){return sheng_bt_is_wifi_2g_mhz(2437u);}\n')
++        subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', *no_fp_flags,
++                        '-I', str(PACKAGE), '-c', str(nofp_c), '-o', str(Path(tmp) / 'bt_nofp_c.o')], check=True)
++        nofp_cpp = Path(tmp) / 'bt_nofp.cpp'
++        nofp_cpp.write_text('#include "BluetoothCoexSleep.h"\nint bt_nofp_cpp(void){return sheng_bt_is_wifi_2g_mhz(2412u);}\n')
++        subprocess.run([CXX, '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O2', *no_fp_flags,
++                        '-I', str(PACKAGE), '-c', str(nofp_cpp), '-o', str(Path(tmp) / 'bt_nofp_cpp.o')], check=True)
++
++    # 2. Run policy & sleep/wake state-machine unit tests under ASan + UBSan.
++    exe = Path(tmp) / 'bt-coex-sleep-host'
++    subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
++                    str(PACKAGE / 'tests/bluetooth_coex_sleep_host.c'), '-o', str(exe)], check=True)
++    r1 = subprocess.run([str(exe)], capture_output=True, text=True)
++
++    # 3. Compile extracted production BootDiagExport.c sysctl TU separately and verify weak-symbol ENOTSUP when absent.
++    sysctl_c = Path(tmp) / 'bt_sysctl_tu.c'
++    sysctl_c.write_text(build_sysctl_tu_c())
++    sysctl_o = Path(tmp) / 'bt_sysctl_tu.o'
++    subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
++                    '-c', str(sysctl_c), '-o', str(sysctl_o)], check=True)
++
++    unlinked_c = Path(tmp) / 'bt_unlinked.c'
++    unlinked_c.write_text(UNLINKED_C)
++    unlinked_exe = Path(tmp) / 'bt-unlinked'
++    subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
++                    str(unlinked_c), str(sysctl_o), '-o', str(unlinked_exe)], check=True)
++    subprocess.run([str(unlinked_exe)], check=True)
++
++    # 4. Link production sysctl TU + BootLog.c [bluetooth coex] formatter under ASan + UBSan.
++    integ_c = Path(tmp) / 'bt_integ.c'
++    integ_c.write_text(build_integration_c())
++    integ_exe = Path(tmp) / 'bt-integ'
++    subprocess.run([CC, '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
++                    '-I', str(PACKAGE), str(integ_c), str(sysctl_o), '-o', str(integ_exe)], check=True)
++    r2 = subprocess.run([str(integ_exe)], capture_output=True, text=True)
++
++# 5. If QcaBluetooth submodule has its prepared out/linux sources locally available, run its offline ASan/UBSan coex suite too.
++r3_out = ''
++if (QCA_BT / 'tools/test-coex.py').is_file() and (QCA_BT / 'out/linux').is_dir():
++    r3 = subprocess.run([sys.executable, '-I', str(QCA_BT / 'tools/test-coex.py')], capture_output=True, text=True)
++    if r3.returncode != 0:
++        sys.stderr.write(r3.stderr)
++        sys.exit(1)
++    r3_out = '; ' + r3.stdout.strip()
++
++sys.stderr.write(r1.stderr + r2.stderr)
++out1 = r1.stdout.strip()
++out2 = r2.stdout.strip()
++print(f'{out1}; {out2}{r3_out}')
++sys.exit(0 if r1.returncode == 0 and r2.returncode == 0 and out1.startswith('PASS') and out2.startswith('PASS') else 1)
+diff --git a/scripts/check-usb-typec-host.py b/scripts/check-usb-typec-host.py
+new file mode 100644
+index 0000000..dd663ef
+--- /dev/null
++++ b/scripts/check-usb-typec-host.py
+@@ -0,0 +1,749 @@
++#!/usr/bin/env python3
++"""Hermetic host ASan/UBSan + freestanding arm64 verification suite for USB Type-C role,
++reverse cable orientation, SuperSpeed self-recovery, DisplayPort Alt-Mode lane protection,
++platform sleep/wake safety, and BootDiagExport.c / BootLog.c diagnostics."""
++
++from pathlib import Path
++import os
++import re
++import subprocess
++import sys
++import tempfile
++
++ROOT = Path(__file__).resolve().parents[1]
++USB_DIR = ROOT / "drivers/QcomDwc3"
++CC = os.environ.get("CC", "clang")
++CXX = os.environ.get("CXX", "clang++")
++
++
++def run(cmd, **kw):
++    subprocess.run([str(x) for x in cmd], check=True, **kw)
++
++
++def is_clang(compiler: str) -> bool:
++    out = subprocess.check_output([compiler, "--version"], text=True)
++    return "clang" in out.lower()
++
++
++def write_stub_headers(inc: Path) -> None:
++    """Create minimal clean-room Darwin/IOKit stub headers for host simulation and freestanding arm64 compile."""
++    for sub in ("IOKit/pwr_mgt", "libkern/c++", "kern", "pexpert"):
++        (inc / sub).mkdir(parents=True, exist_ok=True)
++
++    (inc / "IOKit/IOLib.h").write_text(
++        """#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++typedef int IOReturn;
++typedef int kern_return_t;
++typedef uint32_t IOOptionBits;
++typedef uint64_t IOByteCount;
++typedef uint32_t UInt32;
++typedef int32_t SInt32;
++typedef unsigned int natural_t;
++typedef size_t vm_size_t;
++typedef unsigned long IOPMPowerFlags;
++enum {
++    KERN_SUCCESS = 0,
++    kIOReturnSuccess = 0,
++    kIOReturnNoResources = -1,
++    kIOReturnNoInterrupt = -2,
++    kIOInterruptTypeLevel = 1,
++    kIOMapAnywhere = 1,
++    kIOMapInhibitCache = 2,
++    kIODirectionInOut = 3,
++    kIOMemoryPhysicallyContiguous = 4,
++    kIOServiceSynchronous = 1
++};
++struct IOLock;
++#ifdef __cplusplus
++extern "C" {
++#endif
++void IOLog(const char *fmt, ...);
++void IODelay(unsigned us);
++void IOSleep(unsigned ms);
++void *IOMallocData(size_t size);
++void IOFreeData(void *ptr, size_t size);
++IOLock *IOLockAlloc(void);
++void IOLockLock(IOLock *);
++void IOLockUnlock(IOLock *);
++void IOLockWakeup(IOLock *, void *, bool);
++int IOLockSleep(IOLock *, void *, int);
++int IOLockSleepDeadline(IOLock *, void *, uint64_t, int);
++static inline void bzero_shim(void *p, size_t n) { memset(p, 0, n); }
++#ifdef __cplusplus
++}
++#endif
++#ifndef bzero
++#define bzero(p, n) bzero_shim((p), (n))
++#endif
++"""
++    )
++
++    (inc / "libkern/c++/OSMetaClass.h").write_text(
++        """#pragma once
++#include <stddef.h>
++#include <stdint.h>
++class OSMetaClass {
++public:
++    static void *preModLoad(const char *);
++    static int postModLoad(void *);
++};
++class OSObject {
++    int refs = 1;
++public:
++    virtual ~OSObject() = default;
++    virtual bool init() { return true; }
++    void retain() { __atomic_fetch_add(&refs, 1, __ATOMIC_RELAXED); }
++    virtual void release() {
++        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) delete this;
++    }
++};
++class OSData : public OSObject {
++public:
++    static OSData *withBytes(const void *, unsigned) { return new OSData(); }
++};
++class OSArray : public OSObject {
++public:
++    static OSArray *withObjects(const OSObject **, unsigned) { return new OSArray(); }
++};
++class OSNumber : public OSObject {
++    uint32_t val;
++public:
++    explicit OSNumber(uint32_t v) : val(v) {}
++    uint32_t unsigned32BitValue() const { return val; }
++};
++class OSDictionary : public OSObject {};
++class OSIterator : public OSObject {
++public:
++    OSObject *getNextObject() { return nullptr; }
++};
++#ifndef __has_feature
++#define __has_feature(x) 0
++#endif
++#define OSDeclareDefaultStructors(cls) public: cls() = default; ~cls() override = default;
++#define OSDeclareAbstractStructors(cls) public: cls() = default; ~cls() override = default;
++#define OSDefineMetaClassAndStructors(cls, super)
++#define OSTypeAlloc(cls) (new cls())
++#if defined(__GXX_RTTI) || __has_feature(cxx_rtti)
++#define OSDynamicCast(cls, obj) (dynamic_cast<cls *>(obj))
++#else
++#define OSDynamicCast(cls, obj) (static_cast<cls *>(obj))
++#endif
++#define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
++"""
++    )
++
++    (inc / "libkern/OSKextLib.h").write_text(
++        """#pragma once
++typedef int OSReturn;
++enum { kOSReturnSuccess = 0, kOSKextReturnStartStopError = 1 };
++typedef struct { const char *name; } kmod_info_t;
++#ifdef __cplusplus
++extern "C" OSReturn OSKextLoadKextWithIdentifier(const char *);
++#endif
++"""
++    )
++
++    (inc / "IOKit/IODeviceMemory.h").write_text(
++        """#pragma once
++#include "IOKit/IOLib.h"
++#include "libkern/c++/OSMetaClass.h"
++class IOMemoryMap : public OSObject {
++    uint64_t va;
++    uint64_t length;
++public:
++    IOMemoryMap(void *v, uint64_t len);
++    ~IOMemoryMap() override;
++    uint64_t getVirtualAddress() const { return va; }
++    uint64_t getLength() const { return length; }
++};
++class IODeviceMemory : public OSObject {
++    void *ptr;
++    uint64_t length;
++public:
++    IODeviceMemory(void *p, uint64_t l) : ptr(p), length(l) {}
++    static IODeviceMemory *withRange(uint64_t pa, uint64_t len);
++    IOMemoryMap *map(IOOptionBits options = 0);
++};
++"""
++    )
++
++    (inc / "IOKit/IOBufferMemoryDescriptor.h").write_text(
++        """#pragma once
++#include <stdlib.h>
++#include "IOKit/IOLib.h"
++#include "libkern/c++/OSMetaClass.h"
++class IOBufferMemoryDescriptor : public OSObject {
++    void *buf;
++    size_t len;
++public:
++    IOBufferMemoryDescriptor(void *b, size_t l) : buf(b), len(l) {}
++    ~IOBufferMemoryDescriptor() override { free(buf); }
++    static IOBufferMemoryDescriptor *withOptions(IOOptionBits, size_t cap, size_t align);
++    IOReturn prepare() { return kIOReturnSuccess; }
++    void *getBytesNoCopy() { return buf; }
++    size_t getLength() const { return len; }
++    uint64_t getPhysicalSegment(uint64_t, uint64_t *, uint32_t) { return 0x80000000ull; }
++};
++"""
++    )
++
++    (inc / "IOKit/IOService.h").write_text(
++        """#pragma once
++#include "IOKit/IOLib.h"
++#include "IOKit/IODeviceMemory.h"
++typedef void (*IOInterruptAction)(OSObject *, void *, void *, int);
++class IOPMrootDomain;
++class IONotifier : public OSObject {};
++class IORegistryEntry : public OSObject {
++public:
++    OSObject *getProperty(const char *) { return nullptr; }
++};
++class IOService : public IORegistryEntry {
++public:
++    IOService *attachedChild = nullptr;
++    char name_buf[32] = {};
++    bool init() override { return init(nullptr); }
++    virtual bool init(OSDictionary *) { return true; }
++    virtual bool attach(IOService *p) {
++        if (p && p != getPlatform()) {
++            this->retain();
++            p->attachedChild = this;
++        }
++        return true;
++    }
++    virtual void detach(IOService *);
++    virtual bool start(IOService *) { return true; }
++    virtual void stop(IOService *) {}
++    virtual bool terminate(IOOptionBits = 0);
++    virtual void registerService(IOOptionBits = 0) {}
++    void setName(const char *n) { strncpy(name_buf, n, sizeof(name_buf) - 1); }
++    void setDeviceMemory(OSArray *) {}
++    void setProperty(const char *, const void *, unsigned) {}
++    void setProperty(const char *, const char *) {}
++    void setProperty(const char *, OSObject *) {}
++    void setProperty(const char *, bool) {}
++    void removeProperty(const char *) {}
++    IOMemoryMap *mapDeviceMemoryWithIndex(unsigned, IOOptionBits) {
++        IODeviceMemory *d = IODeviceMemory::withRange(0x0a60c000, 0x1000);
++        if (!d) return nullptr;
++        IOMemoryMap *m = d->map(0);
++        d->release();
++        return m;
++    }
++    virtual IOReturn getInterruptType(int, int *) { return kIOReturnNoInterrupt; }
++    virtual IOReturn registerInterrupt(int, OSObject *, IOInterruptAction, void *) { return kIOReturnNoInterrupt; }
++    virtual IOReturn unregisterInterrupt(int) { return kIOReturnNoInterrupt; }
++    virtual IOReturn enableInterrupt(int) { return kIOReturnNoInterrupt; }
++    virtual IOReturn disableInterrupt(int) { return kIOReturnNoInterrupt; }
++    IOReturn changePowerStateTo(unsigned long state);
++    unsigned long getPowerState() const { return 3; }
++    static IOService *getPlatform();
++    static IOService *getResourceService();
++    static IOPMrootDomain *getPMRootDomain();
++    static OSDictionary *serviceMatching(const char *);
++    static OSIterator *getMatchingServices(OSDictionary *);
++};
++typedef IOReturn (*IOPMInterestHandler)(void *, void *, natural_t, IOService *, void *, vm_size_t);
++IONotifier *registerSleepWakeInterest(IOPMInterestHandler, void *, void *);
++"""
++    )
++
++    (inc / "IOKit/IOPlatformExpert.h").write_text("#pragma once\n#include \"IOKit/IOService.h\"\n")
++    (inc / "IOKit/IOMessage.h").write_text(
++        """#pragma once
++enum {
++    kIOMessageSystemWillSleep = 0xe0000280u,
++    kIOMessageSystemWillNotSleep = 0xe0000290u,
++    kIOMessageSystemHasPoweredOn = 0xe0000300u
++};
++"""
++    )
++    (inc / "IOKit/pwr_mgt/RootDomain.h").write_text(
++        """#pragma once
++#include "IOKit/IOService.h"
++class IOPMrootDomain : public IOService {};
++"""
++    )
++    (inc / "kern/thread.h").write_text(
++        """#pragma once
++typedef struct thread *thread_t;
++typedef int wait_result_t;
++enum { THREAD_UNINT = 0 };
++#ifdef __cplusplus
++extern "C" {
++#endif
++int kernel_thread_start(void (*)(void *, wait_result_t), void *, thread_t *);
++void thread_deallocate(thread_t);
++thread_t current_thread(void);
++void thread_terminate(thread_t);
++#ifdef __cplusplus
++}
++#endif
++"""
++    )
++    (inc / "kern/clock.h").write_text(
++        """#pragma once
++#include <stdint.h>
++enum { kMillisecondScale = 1000000u, kSecondScale = 1000000000u };
++#ifdef __cplusplus
++extern "C" {
++#endif
++uint64_t mach_absolute_time(void);
++void clock_interval_to_deadline(uint32_t, uint32_t, uint64_t *);
++#ifdef __cplusplus
++}
++#endif
++"""
++    )
++    (inc / "pexpert/pexpert.h").write_text(
++        """#pragma once
++#include <stdbool.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++bool PE_parse_boot_argn(const char *name, void *val, int max_len);
++#ifdef __cplusplus
++}
++#endif
++"""
++    )
++    (inc / "OriginalUsbXdciABI.h").write_text(
++        """#pragma once
++#include "IOKit/IOService.h"
++class AppleUSBXDCI : public IOService {
++    OSDeclareAbstractStructors(AppleUSBXDCI)
++    unsigned char originalPrivate[0x2640 - sizeof(IOService)] = {};
++public:
++    bool start(IOService *) override;
++    virtual bool XDCI_KEEP_CONFIGURATIONS() { return true; }
++    virtual bool XDCI_TRANSPORT_ACTIVE() { return false; }
++    virtual uint32_t XDCI_DESIRED_POWER();
++    virtual IOReturn XDCI_POWER_ON() = 0;
++    virtual IOReturn XDCI_POWER_OFF() = 0;
++    virtual void XDCI_PARAMETERS() = 0;
++    virtual IOReturn XDCI_CONTROLLER_RESET();
++    virtual uint32_t XDCI_PERIODIC_USAGE() { return 0; }
++    virtual void XDCI_PERIODIC_SET(uint32_t) {}
++};
++"""
++    )
++    (inc / "OriginalUsbXhciABI.h").write_text(
++        """#pragma once
++#include "IOKit/IOService.h"
++class AppleUSBXHCI : public IOService {
++    OSDeclareAbstractStructors(AppleUSBXHCI)
++    unsigned char originalPrivate[0x1200 - sizeof(IOService)] = {};
++public:
++    bool start(IOService *) override;
++    virtual uint32_t XHCI_DESIRED_POWER() { return 0; }
++    virtual uint64_t XHCI_READ64(void *, uint32_t) { return 0; }
++    virtual void XHCI_WRITE64(void *, uint32_t, uint64_t) {}
++};
++"""
++    )
++
++
++def extract_production_boot_integration(tmp: Path) -> None:
++    """Extract the exact unixnu_usb_role / unixnu_usb_diag block from BootDiagExport.c
++    into its own sysctl_tu.c translation unit, and [usb policy] from BootLog.c."""
++    bde_text = (ROOT / "package/BootDiagExport.c").read_text(encoding="utf-8")
++    marker = "// Runtime USB Type-C role policy"
++    idx = bde_text.find(marker)
++    if idx < 0:
++        raise SystemExit("Missing USB Type-C sysctl block in package/BootDiagExport.c")
++    bde_snippet = bde_text[idx:]
++
++    bl_text = (ROOT / "package/BootLog.c").read_text(encoding="utf-8")
++    m = re.search(r"      if \(qcom_dwc3_format_diag\) \{.*?\n      \}", bl_text, re.S)
++    if not m:
++        raise SystemExit("Missing [usb policy] snippet in package/BootLog.c")
++    bl_snippet = m.group(0)
++
++    (tmp / "sysctl_shim.h").write_text(
++        """#pragma once
++#include <errno.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++struct sysctl_oid { int dummy; };
++struct sysctl_req {
++    void *oldptr;
++    size_t oldlen;
++    size_t oldidx;
++    const void *newptr;
++    size_t newlen;
++};
++#define SYSCTL_HANDLER_ARGS (struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++#define CTLTYPE_INT 1
++#define CTLTYPE_STRING 2
++#define CTLFLAG_RD 0x80000000u
++#define CTLFLAG_RW 0xc0000000u
++#define CTLFLAG_LOCKED 0x00800000u
++#define OID_AUTO (-1)
++#define SYSCTL_PROC(parent, nbr, name, access, ptr, arg, handler, fmt, descr) \\
++    int test_call_##name(struct sysctl_oid *o, void *a1, int a2, struct sysctl_req *r) { \\
++        (void)descr; return handler(o, a1, a2, r); \\
++    }
++
++static inline int SYSCTL_OUT(struct sysctl_req *req, const void *p, size_t l) {
++    if (req->oldptr) {
++        if (l > req->oldlen) return ENOMEM;
++        memcpy(req->oldptr, p, l);
++    }
++    req->oldidx += l;
++    return 0;
++}
++
++static inline int sysctl_handle_int(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req) {
++    (void)oidp; (void)arg2;
++    int rc = SYSCTL_OUT(req, arg1, sizeof(int));
++    if (rc || !req->newptr) return rc;
++    if (req->newlen != sizeof(int)) return EINVAL;
++    memcpy(arg1, req->newptr, sizeof(int));
++    return 0;
++}
++"""
++    )
++
++    (tmp / "sysctl_tu.c").write_text('#include "sysctl_shim.h"\n' + bde_snippet + "\n")
++
++    (tmp / "provider_tu.c").write_text(
++        f"""#include <stdio.h>
++#include <string.h>
++#include "{(USB_DIR / 'QcomUsbPolicy.h').as_posix()}"
++
++static int g_stage = 0;
++static struct QusbPolicyState g_pol;
++
++void provider_set_stage(int st) {{
++    if (st != 0 && g_stage == 0) qusb_policy_init(&g_pol);
++    g_stage = st;
++}}
++
++int qcom_dwc3_set_role_mode(int mode) {{
++    if (!qusb_mode_valid(mode)) return 22;
++    g_pol.role_mode = mode;
++    return 0;
++}}
++
++int qcom_dwc3_get_role_mode(void) {{
++    if (g_stage == 0) return -2;
++    return g_pol.role_mode;
++}}
++
++unsigned qcom_dwc3_format_diag(char *buf, unsigned size) {{
++    if (!buf || size < 2 || g_stage == 0) return 0;
++    struct QusbDiagSnapshot s;
++    memset(&s, 0, sizeof s);
++    s.stage = g_stage;
++    s.applied_role = g_pol.role_mode == QUSB_MODE_AUTO ? QUSB_ROLE_HOST : g_pol.role_mode;
++    s.role_mode = g_pol.role_mode;
++    s.ss_active = 1;
++    s.applied_reverse = 1;
++    s.ucsi_state = 9;
++    s.ucsi_connected = 1;
++    s.ucsi_partner = 2;
++    s.ucsi_usb = 1;
++    return qusb_format_diag(&s, buf, size);
++}}
++"""
++    )
++
++    (tmp / "bootlog_tu.c").write_text(
++        f"""#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++
++extern unsigned qcom_dwc3_format_diag(char *, unsigned) __attribute__((weak));
++
++static size_t put(char *out, size_t at, size_t cap, const char *row, size_t row_cap) {{
++    (void)row_cap;
++    const size_t n = strlen(row);
++    if (at + n + 2 <= cap) {{
++        memcpy(out + at, row, n);
++        at += n;
++        out[at++] = '\\n';
++        out[at] = '\\0';
++    }}
++    return at;
++}}
++
++size_t format_boot_log_usb_policy(char *out, size_t cap) {{
++    char row[200];
++    size_t at = 0;
++    out[0] = '\\0';
++{bl_snippet}
++    return at;
++}}
++"""
++    )
++
++    (tmp / "main_linked.c").write_text(
++        """#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "sysctl_shim.h"
++
++extern int test_call_unixnu_usb_role(struct sysctl_oid *, void *, int, struct sysctl_req *);
++extern int test_call_unixnu_usb_diag(struct sysctl_oid *, void *, int, struct sysctl_req *);
++extern void provider_set_stage(int);
++extern size_t format_boot_log_usb_policy(char *, size_t);
++
++static unsigned checks = 0;
++#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\\n", __FILE__, __LINE__, #c); exit(1); } ++checks; } while (0)
++
++int main(void) {
++    struct sysctl_oid oid = {0};
++    int out_val = 99, new_val = 0;
++    char text[256], logbuf[256];
++
++    // Before USB bring-up (stage == 0): ENOENT and empty boot log row.
++    provider_set_stage(0);
++    struct sysctl_req r0 = {&out_val, sizeof out_val, 0, NULL, 0};
++    CHECK(test_call_unixnu_usb_role(&oid, NULL, 0, &r0) == ENOENT);
++    struct sysctl_req d0 = {text, sizeof text, 0, NULL, 0};
++    CHECK(test_call_unixnu_usb_diag(&oid, NULL, 0, &d0) == ENOENT);
++    CHECK(format_boot_log_usb_policy(logbuf, sizeof logbuf) == 0);
++
++    // After bring-up (stage == 12): default -1 (auto), RW transitions -1 -> 2 -> 1 -> 0 -> -1, EINVAL on -2 and 3.
++    provider_set_stage(12);
++    struct sysctl_req r1 = {&out_val, sizeof out_val, 0, NULL, 0};
++    CHECK(test_call_unixnu_usb_role(&oid, NULL, 0, &r1) == 0 && out_val == -1);
++
++    for (int mode = 2; mode >= -1; --mode) {
++        new_val = mode;
++        struct sysctl_req rw = {&out_val, sizeof out_val, 0, &new_val, sizeof new_val};
++        CHECK(test_call_unixnu_usb_role(&oid, NULL, 0, &rw) == 0);
++        struct sysctl_req rd = {&out_val, sizeof out_val, 0, NULL, 0};
++        CHECK(test_call_unixnu_usb_role(&oid, NULL, 0, &rd) == 0 && out_val == mode);
++    }
++
++    const int bads[3] = {-2, 3, 99};
++    for (unsigned i = 0; i < 3; ++i) {
++        new_val = bads[i];
++        struct sysctl_req bad_req = {&out_val, sizeof out_val, 0, &new_val, sizeof new_val};
++        CHECK(test_call_unixnu_usb_role(&oid, NULL, 0, &bad_req) == EINVAL);
++    }
++
++    memset(text, 0x7f, sizeof text);
++    struct sysctl_req dr = {text, sizeof text, 0, NULL, 0};
++    CHECK(test_call_unixnu_usb_diag(&oid, NULL, 0, &dr) == 0);
++    CHECK(dr.oldidx == strlen(text) + 1);
++    CHECK(strstr(text, "st=12 role=host(auto) spd=ss-10g rev=1") != NULL);
++
++    const size_t log_len = format_boot_log_usb_policy(logbuf, sizeof logbuf);
++    CHECK(log_len > 40 && strncmp(logbuf, "[usb policy] st=12 role=host(auto)", 34) == 0);
++
++    printf("PASS usb_boot_integration_linked: %u checks\\n", checks);
++    return 0;
++}
++"""
++    )
++
++    (tmp / "main_unlinked.c").write_text(
++        """#include <errno.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include "sysctl_shim.h"
++
++        extern int test_call_unixnu_usb_role(struct sysctl_oid *, void *, int, struct sysctl_req *);
++extern int test_call_unixnu_usb_diag(struct sysctl_oid *, void *, int, struct sysctl_req *);
++extern size_t format_boot_log_usb_policy(char *, size_t);
++
++int main(void) {
++    struct sysctl_oid oid = {0};
++    int out_val = 0;
++    char text[64], logbuf[64];
++    struct sysctl_req r1 = {&out_val, sizeof out_val, 0, NULL, 0};
++    struct sysctl_req r2 = {text, sizeof text, 0, NULL, 0};
++    if (test_call_unixnu_usb_role(&oid, NULL, 0, &r1) != ENOTSUP) return 1;
++    if (test_call_unixnu_usb_diag(&oid, NULL, 0, &r2) != ENOTSUP) return 1;
++    if (format_boot_log_usb_policy(logbuf, sizeof logbuf) != 0) return 1;
++    printf("PASS usb_boot_integration_weak_unlinked: 3 checks\\n");
++    return 0;
++}
++"""
++    )
++
++
++def main() -> int:
++    common_warn = ["-Wall", "-Wextra", "-Werror"]
++    san = ["-O1", "-g", "-fsanitize=address,undefined"]
++    no_fpu = ["-mno-sse", "-mno-sse2", "-mno-mmx", "-mno-80387"] if os.uname().machine == "x86_64" else ["-mgeneral-regs-only"]
++
++    with tempfile.TemporaryDirectory(prefix="unixnu-usb-typec-") as td:
++        tmp = Path(td)
++        inc = tmp / "stub-inc"
++        write_stub_headers(inc)
++
++        # Phase 1: QcomDwc3 UCSI protocol test (C++17 ASan+UBSan)
++        ucsi_bin = tmp / "ucsi_host"
++        run([CXX, "-std=c++17", *common_warn, *san, "-I", str(USB_DIR),
++             str(USB_DIR / "tests/ucsi_host.cpp"), "-o", str(ucsi_bin)])
++        run([ucsi_bin])
++
++        # Phase 2: Pure policy + register-step test compiled as C11 (strict no-FPU) + freestanding no-FPU C++17 TU + C++17 ASan/UBSan
++        pol_c_bin = tmp / "usb_typec_c11"
++        run([CC, "-std=c11", "-O2", "-g", *common_warn, *no_fpu, "-fsanitize=address,undefined",
++             str(ROOT / "package/tests/usb_typec_host.c"), "-o", str(pol_c_bin)])
++        run([pol_c_bin])
++
++        freestanding_cxx = tmp / "freestanding_policy.cpp"
++        freestanding_cxx.write_text(
++            f'#include "{(USB_DIR / "QcomUcsi.h").as_posix()}"\n'
++            f'#include "{(USB_DIR / "QcomUsbPolicy.h").as_posix()}"\n'
++            "int qusb_freestanding_probe(struct QusbPolicyState *p) {\n"
++            "    qusb_policy_init(p);\n"
++            "    return qusb_resolve_role(p, 0, 1, 1, 1, 2, 0, 1);\n"
++            "}\n"
++        )
++        run([CXX, "-std=c++17", "-ffreestanding", *common_warn, *no_fpu,
++             "-c", str(freestanding_cxx), "-o", str(tmp / "freestanding_policy.o")])
++
++        pol_cxx_bin = tmp / "usb_typec_cxx17"
++        run([CXX, "-std=c++17", "-O2", "-g", *common_warn, "-fsanitize=address,undefined",
++             "-x", "c++", str(ROOT / "package/tests/usb_typec_host.c"), "-o", str(pol_cxx_bin)])
++        run([pol_cxx_bin])
++
++        # Phase 3: Separate-TU extracted BootDiagExport.c & BootLog.c integration (linked + weak-unlinked ENOTSUP)
++        extract_production_boot_integration(tmp)
++        sysctl_o = tmp / "sysctl_tu.o"
++        bootlog_o = tmp / "bootlog_tu.o"
++        run([CC, "-std=c11", *common_warn, *san, "-c", str(tmp / "sysctl_tu.c"), "-o", str(sysctl_o)])
++        run([CC, "-std=c11", *common_warn, *san, "-c", str(tmp / "bootlog_tu.c"), "-o", str(bootlog_o)])
++        linked_bin = tmp / "boot_linked"
++        run([CC, "-std=c11", *common_warn, *san, str(sysctl_o), str(bootlog_o), str(tmp / "provider_tu.c"),
++             str(tmp / "main_linked.c"), "-o", str(linked_bin)])
++        run([linked_bin])
++
++        unlinked_bin = tmp / "boot_unlinked"
++        run([CC, "-std=c11", *common_warn, *san, str(sysctl_o), str(bootlog_o),
++             str(tmp / "main_unlinked.c"), "-o", str(unlinked_bin)])
++        run([unlinked_bin])
++
++        # Phase 4: End-to-end production QcomDwc3.cpp + UsbProbe.cpp + GeniI2c.c + QcomRpmh.c multi-threaded SM8550 simulation
++        gcc_extra = [] if is_clang(CXX) else ["-Wno-attributes", "-Dweak_import=weak"]
++        genii2c_o = tmp / "GeniI2c.o"
++        rpmh_o = tmp / "QcomRpmh.o"
++        run([CC, "-std=c11", *common_warn, *san, "-c", str(ROOT / "package/GeniI2c.c"), "-o", str(genii2c_o)])
++        run([CC, "-std=c11", *common_warn, *san, "-c", str(ROOT / "package/QcomRpmh.c"), "-o", str(rpmh_o)])
++
++        dwc3_o = tmp / "QcomDwc3.o"
++        probe_o = tmp / "UsbProbe.o"
++        sim_flags = ["-std=c++17", *common_warn, *gcc_extra, *san, "-DXNU_TARGET_OS_OSX=1",
++                     "-I", str(inc), "-I", str(USB_DIR), "-I", str(ROOT / "package")]
++        run([CXX, *sim_flags, "-c", str(USB_DIR / "QcomDwc3.cpp"), "-o", str(dwc3_o)])
++        run([CXX, *sim_flags, "-c", str(ROOT / "package/UsbProbe.cpp"), "-o", str(probe_o)])
++
++        sim_bin = tmp / "usb_dwc3_sim"
++        run([CXX, *sim_flags, str(dwc3_o), str(probe_o), str(genii2c_o), str(rpmh_o),
++             str(ROOT / "package/tests/usb_dwc3_sim_host.cpp"),
++             "-Wl,--wrap=geni_i2c_start_write,--wrap=geni_i2c_start_read",
++             "-lpthread", "-o", str(sim_bin)])
++        run([sim_bin])
++
++        # Phase 5: Backward-compatibility link check of UsbProbe.cpp against a legacy QcomDwc3 without new hooks
++        legacy_stub = tmp / "legacy_dwc3.cpp"
++        legacy_stub.write_text(
++            """#include <stdint.h>
++#include "libkern/OSKextLib.h"
++#include "IOKit/IOService.h"
++#include "IOKit/pwr_mgt/RootDomain.h"
++#include "kern/thread.h"
++#include "pexpert/pexpert.h"
++kmod_info_t g_kernel_kmod_info = {"legacy"};
++extern "C" {
++volatile uint32_t native_usb_stats[54];
++bool qcom_dwc3_bring_up(void) { return false; }
++void qcom_dwc3_publish(void) {}
++void qcom_dwc3_diag(bool) {}
++void qcom_dwc3_host_load(int) {}
++void qcom_dwc3_legacy_init(void) __asm__("__GLOBAL__sub_I_QcomDwc3.cpp");
++void qcom_dwc3_legacy_init(void) {}
++void IOSleep(unsigned) {}
++bool PE_parse_boot_argn(const char *n, void *v, int) {
++    if (n[0] == 'u' && n[3] == 0) { *(unsigned *)v = 1; return true; }
++    return false;
++}
++OSReturn OSKextLoadKextWithIdentifier(const char *) { return 0; }
++int kernel_thread_start(void (*fn)(void *, wait_result_t), void *a, thread_t *t) { fn(a, 0); *t = (thread_t)1; return 0; }
++void thread_deallocate(thread_t) {}
++thread_t current_thread(void) { return (thread_t)1; }
++void thread_terminate(thread_t) {}
++void sheng_usb_probe(void);
++}
++void *OSMetaClass::preModLoad(const char *) { return (void *)1; }
++int OSMetaClass::postModLoad(void *) { return 0; }
++void IOService::detach(IOService *) {}
++bool IOService::terminate(IOOptionBits) { return true; }
++IOService *IOService::getPlatform() { return nullptr; }
++IOPMrootDomain *IOService::getPMRootDomain() { return nullptr; }
++IONotifier *registerSleepWakeInterest(IOPMInterestHandler, void *, void *) { return nullptr; }
++int main() {
++    sheng_usb_probe();
++    return 0;
++}
++"""
++        )
++        legacy_bin = tmp / "usb_legacy_compat"
++        run([CXX, *sim_flags, str(probe_o), str(legacy_stub), "-o", str(legacy_bin)])
++        run([legacy_bin])
++        print("PASS usb_legacy_weak_import_compat: 1 check")
++
++        # Phase 6: Apple arm64 kernel freestanding -mgeneral-regs-only Mach-O cross-compile check (macOS 27 & iPadOS 27)
++        if is_clang(CXX):
++            res_dir = Path(subprocess.check_output([CXX, "-print-resource-dir"], text=True).strip()) / "include"
++            fs_inc = tmp / "freestanding-inc"
++            fs_inc.mkdir(parents=True, exist_ok=True)
++            (fs_inc / "string.h").write_text(
++                """#pragma once
++#include <stddef.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++void *memcpy(void *, const void *, size_t);
++void *memset(void *, int, size_t);
++char *strncpy(char *, const char *, size_t);
++int strcmp(const char *, const char *);
++#ifdef __cplusplus
++}
++#endif
++"""
++            )
++            (fs_inc / "stdlib.h").write_text(
++                """#pragma once
++#include <stddef.h>
++#ifdef __cplusplus
++extern "C" void free(void *);
++#else
++void free(void *);
++#endif
++"""
++            )
++            for triple, osx in (("arm64-apple-macos27.0", "1"), ("arm64-apple-ios27.0", "0")):
++                arm_flags = [
++                    f"--target={triple}", "-std=c++17", "-ffreestanding", "-nostdinc",
++                    "-mgeneral-regs-only", "-fno-builtin", "-fno-exceptions", "-fno-rtti", *common_warn,
++                    f"-DXNU_TARGET_OS_OSX={osx}", "-isystem", str(res_dir), "-isystem", str(fs_inc),
++                    "-I", str(inc), "-I", str(USB_DIR), "-I", str(ROOT / "package")
++                ]
++                out_dwc3 = tmp / f"QcomDwc3_{triple}.o"
++                out_probe = tmp / f"UsbProbe_{triple}.o"
++                run([CXX, *arm_flags, "-c", str(USB_DIR / "QcomDwc3.cpp"), "-o", str(out_dwc3)])
++                run([CXX, *arm_flags, "-c", str(ROOT / "package/UsbProbe.cpp"), "-o", str(out_probe)])
++                magic_d = out_dwc3.read_bytes()[:4]
++                magic_p = out_probe.read_bytes()[:4]
++                if magic_d != b"\xcf\xfa\xed\xfe" or magic_p != b"\xcf\xfa\xed\xfe":
++                    raise SystemExit(f"Expected 64-bit Mach-O magic for {triple}")
++            print("PASS usb_arm64_freestanding_macho: macos27 + ios27 QcomDwc3.o & UsbProbe.o (0 warnings)")
++
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

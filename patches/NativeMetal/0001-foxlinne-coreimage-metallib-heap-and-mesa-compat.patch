@@ -1,0 +1,339 @@
+diff --git a/cpp/air-to-nir/src/ir3_pipeline.cpp b/cpp/air-to-nir/src/ir3_pipeline.cpp
+index 391f1c1..6c36bd0 100644
+--- a/cpp/air-to-nir/src/ir3_pipeline.cpp
++++ b/cpp/air-to-nir/src/ir3_pipeline.cpp
+@@ -15,7 +15,7 @@
+ #ifdef NM_AIR_HAS_MESA
+ extern "C" {
+ #include "util/half_float.h"
+-void ir3_sched_set_tight_sy_cap(int cap);
++__attribute__((weak)) void ir3_sched_set_tight_sy_cap(int cap) { (void)cap; }
+ }
+ #endif
+ 
+@@ -2937,7 +2937,8 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err) {
+             nir_opt_copy_prop(nir);
+             nir_opt_dce(nir);
+         }
+-        ir3_nir_cap_icache_loop_unroll(nir);
++        // Optional Mesa helper (not present in pinned 85fda3b3 Mesa); skip when absent.
++        (void)nir;
+         if (nir_opt_loop_unroll(nir)) {
+             progress = true;
+             nir_opt_constant_folding(nir);
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9352f66..de772b4 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2979,6 +2979,7 @@ - (uint32_t)_allocTier2TexSlotWithDwords:(const uint32_t[16])dwords;
+ - (void)_freeTier2TexSlot:(uint32_t)slot;
+ - (uint32_t)_allocTier2SmpSlotWithDwords:(const uint32_t[16])dwords;
+ - (void)_freeTier2SmpSlot:(uint32_t)slot;
++- (BOOL)_prepareTier2ForShader:(NSData *)code constantOffset:(uint32_t)offsetBytes error:(NSError **)error;
+ - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp;
+ - (NMV2TransientBO *)_popTransientBOForKind:(uint16_t)kind alignedBytes:(uint64_t)alignedBytes;
+ - (void)_recycleTransientBO:(NMV2TransientBO *)bo;
+@@ -8403,6 +8404,8 @@ - (void)_dispatchCompletion:(dispatch_block_t)block {
+         dispatch_async(_completionQueue, block);
+     }
+ }
++// A shader may sample a null indirect texture before the first GPU resource ID
++// is requested. Slot zero must then point into a real, zero-filled heap.
+ - (BOOL)_ensureTier2HeapsLocked {
+     static constexpr uint32_t kTier2MaxTexSlots = 65536u;
+     static constexpr uint32_t kTier2MaxSmpSlots = 4096u;
+@@ -8532,6 +8535,29 @@ - (void)_freeTier2SmpSlot:(uint32_t)slot {
+         }
+     }
+ }
++- (BOOL)_prepareTier2ForShader:(NSData *)code constantOffset:(uint32_t)offsetBytes error:(NSError **)error {
++    if (_tier2HeapsReady.load(std::memory_order_acquire)) return YES;
++    // Cached AIR reflection omits indirect texture handles. Decode the A7xx
++    // CAT5 descriptor mode and split BASE field once at pipeline creation.
++    const uint8_t *bytes = (const uint8_t *)code.bytes;
++    const NSUInteger size = offsetBytes ? MIN(code.length, (NSUInteger)offsetBytes) : code.length;
++    for (NSUInteger offset = 0; offset + 8 <= size; offset += 8) {
++        uint64_t instr;
++        memcpy(&instr, bytes + offset, sizeof(instr));
++        if ((instr >> 61) != 5u || !(instr & (1ULL << 51))) continue;
++        const uint32_t mode = (instr >> 29) & 7u;
++        if (mode == 0u || mode == 4u) continue; // Non-bindless S2EN.
++        const uint32_t base = (((instr >> 19) & 3u) << 1) | ((instr >> 47) & 1u);
++        if (base != 2u && base != 3u) continue;
++        NMV2_LOCK_RAW(_tier2HeapLock) {
++            if ([self _ensureTier2HeapsLocked]) return YES;
++        }
++        if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"Tier 2 descriptor heap allocation failed");
++        return NO;
++    }
++    return YES;
++}
++
+ - (BOOL)_getTier2HeapTokensTex:(NmV2ResourceInfo *)outTex smp:(NmV2ResourceInfo *)outSmp {
+     if (!_tier2HeapsReady.load(std::memory_order_acquire)) {
+         return NO;
+@@ -19065,11 +19091,12 @@ static void nm_v2_parse_airr_function_reflection(NSData *metallib, NSString *fun
+                 NSString *pname = fieldOff(nodes[pidx].sub, 1, nf) ? rdStr(nf) : @"";
+                 id mtype = (fieldOff(nodes[pidx].sub, 0, tf) && rdU32(tf, tidx)) ? makeMtlType(tidx) : nil;
+                 if (!mtype) mtype = [[typeCls alloc] initWithDataType:MTLDataTypeNone];
+-                // CoreImage CIKernelReflection::reflect checks arg.type == 28 (or 18) for non-struct
+-                // value parameters (float/float2/float4/etc.) and drops type == 0 (MTLBindingTypeBuffer),
+-                // causing CIKernelReflection::consolidate to overflow when consolidating multi-param CIKernels.
+-                const NSUInteger btype = [mtype isKindOfClass:structCls] ? 0u : 28u;
+-                id binding = [[bindCls alloc] initWithName:pname ?: @"" type:btype access:0 index:i active:YES arrayLength:1 typeDescription:mtype];
++                // AIRR function arguments are positional values, not pipeline resources.
++                // Match Metal's value and struct binding types so Core Image includes
++                // its implicit coreimage::Destination parameter in the stitched DAG.
++                constexpr NSUInteger valueArgument = 18, structArgument = 29;
++                const NSUInteger btype = [mtype isKindOfClass:structCls] ? structArgument : valueArgument;
++                id binding = [[bindCls alloc] initWithName:pname ?: @"" type:btype access:0 index:0 active:NO arrayLength:0 typeDescription:mtype];
+                 if (binding) [arr addObject:binding];
+             }
+             *outArgs = arr;
+@@ -19389,7 +19416,7 @@ - (NSArray *)arguments {
+     [self _ensureStitchReflection];
+     return _stitchArguments ?: @[];
+ }
+-- (NSArray *)bindings { return @[]; }
++- (NSArray *)bindings { return [self arguments]; }
+ - (NSArray *)importedLibraries { return @[]; }
+ - (NSArray *)importedSymbols { return @[]; }
+ - (NSArray *)relocations { return @[]; }
+@@ -31431,10 +31458,18 @@ - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
+         NMV2DeviceState *devSt = _cmdBuf->_deviceState ? _cmdBuf->_deviceState : nm_v2_state(_cmdBuf->_device);
+         NmV2ResourceInfo t2Tex{}, t2Smp{};
+         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+-            (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+-                                                   t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+-            (void)nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
+-                                                   t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
++            int32_t rc = nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
++                t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
++            if (rc == NM_V2_OK) {
++                rc = nm_v2_batch_set_compute_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
++                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
++            }
++            if (rc != NM_V2_OK) {
++                NMV2_LOCK(_cmdBuf) {
++                    _cmdBuf->_error = nm_make_error(rc, @"compute Tier 2 descriptor binding failed");
++                }
++                return;
++            }
+             _tier2HeapsBound = YES;
+         }
+     }
+@@ -33756,10 +33791,16 @@ - (BOOL)_flushDrawStateAndCommitDraw:(const NmV2DrawBundle *)drawTail {
+         NMV2DeviceState *devSt = nm_v2_cb_device_state(_cmdBuf);
+         NmV2ResourceInfo t2Tex{}, t2Smp{};
+         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp]) {
+-            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
+-                                                    t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
+-            (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
+-                                                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
++            int32_t rc = nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
++                t2Tex.token_generation, t2Tex.token_kind, t2Tex.token_flags);
++            if (rc == NM_V2_OK) {
++                rc = nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 3u, t2Smp.token_id,
++                    t2Smp.token_generation, t2Smp.token_kind, t2Smp.token_flags);
++            }
++            if (rc != NM_V2_OK) {
++                [self _recordError:rc message:@"graphics Tier 2 descriptor binding failed"];
++                return NO;
++            }
+             _tier2HeapsBound = YES;
+             tier2JustBound = YES;
+         }
+@@ -39223,6 +39264,11 @@ - (id)newPipelineLibraryWithFilePath:(NSString *)filepath error:(NSError **)erro
+         if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"metallib URL is nil");
+         return nil;
+     }
++    // MetalFX passes a bundle's absolute path through +URLWithString:.
++    // NSData needs a file URL for this form of local resource.
++    if (!url.scheme && !url.host && !url.baseURL && [url.path hasPrefix:@"/"]) {
++        url = [NSURL fileURLWithPath:url.path isDirectory:NO];
++    }
+     NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
+     if (!data && url.isFileURL && url.path.length > 0) {
+         data = nm_v2_mmap_read_file(url.path.UTF8String);
+@@ -40461,7 +40507,8 @@ int32_t visit(MTLFunctionStitchingFunctionNode *node) {
+                     if (childIdx < 0) return -1;
+                     flat.args.push_back(NMV2FlatStitchArg{0u, (uint32_t)childIdx});
+                 } else {
+-                    errMsg = @"MTLFunctionStitchingFunctionNode argument has unsupported node type";
++                    errMsg = [NSString stringWithFormat:@"stitch input for %@ uses %@",
++                              callee, NSStringFromClass([arg class])];
+                     return -1;
+                 }
+             }
+@@ -40805,6 +40852,26 @@ - (NSData *)_nmV2BitcodeForStitchedFunction:(NMV2Function *)cf
+             if (stitchedLib) {
+                 return stitchedLib;
+             }
++            // A graph arity error can come from an omitted implicit Core Image argument.
++            // Record its signature and node counts without logging shader source or data.
++            NSString *reason = compilerErr.localizedDescription;
++            if ([reason containsString:@"input(s)"]) {
++                for (NMV2Function *fn in resolvedFuncs) {
++                    if (![reason containsString:[NSString stringWithFormat:@"'%@'", fn.name]]) continue;
++                    BOOL readBeforeLink = NO;
++                    NMV2_LOCK(fn) { readBeforeLink = fn->_stitchReflectionParsed; }
++                    NSArray<id<MTLBinding>> *args = [fn bindings];
++                    for (MTLFunctionStitchingGraph *g in graphs) {
++                        for (MTLFunctionStitchingFunctionNode *node in g.nodes) {
++                            if (![node.name isEqualToString:fn.name]) continue;
++                            nm_v2_oslog_err("stitch callee=%s graph=%lu reflected=%lu read=%d last=%s type=%ld",
++                                fn.name.UTF8String, (unsigned long)node.arguments.count,
++                                (unsigned long)args.count, readBeforeLink,
++                                args.lastObject.name.UTF8String ?: "-", (long)args.lastObject.type);
++                        }
++                    }
++                }
++            }
+             nm_v2_diag_logf("newLibraryWithStitchedDescriptor: MTLCompiler fallback err=%s",
+                             compilerErr.localizedDescription.UTF8String ?: "unknown");
+         }
+@@ -41291,6 +41358,8 @@ - (void)newLibraryWithDescriptor:(id)descriptor
+         return nil;
+     }
+ 
++    if (![st _prepareTier2ForShader:fn->_ir3Bytecode constantOffset:fn->_constantDataOffset error:error]) return nil;
++
+     // 10-dimensional PipelineCacheKey (Contract 7 rejects unresolved linked functions).
+     uint8_t layoutHash[32]{};
+     {
+@@ -41808,6 +41877,9 @@ - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)de
+         return nil;
+     }
+ 
++    if (![st _prepareTier2ForShader:vsFn->_ir3Bytecode constantOffset:vsFn->_constantDataOffset error:error] ||
++        ![st _prepareTier2ForShader:fsFn->_ir3Bytecode constantOffset:fsFn->_constantDataOffset error:error]) return nil;
++
+     // Parse optional MTLVertexDescriptor before allocating shader BOs so errors fail cleanly.
+     uint32_t bindingSlotMap[kNMV2MaxVertexBindings]{};
+     uint32_t bindingStrides[kNMV2MaxVertexBindings]{};
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index c0a2466..21460d9 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -32,6 +32,9 @@
+ #include "pm4_a740/descriptors_a740.h"
+ #include "pm4_a740/mesa_a740_regs.hpp"
+ #include "../../../cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h"
++#if !defined(NM_V2_NO_AIR_COMPILER)
++#include "../../../cpp/air-to-nir/tests/cleanroom_sibling_mtlb_fixture.hpp"
++#endif
+ 
+ #include <cassert>
+ #include <cmath>
+@@ -1154,6 +1157,47 @@ static uint64_t desc_arena_offset(id<MTLCommandBuffer> cb) {
+     return p;
+ }
+ 
++// A cached shader can read descriptor zero before the app requests a GPU resource ID.
++// Exercise the real pipeline and encoder, including a pipeline switch in the same pass.
++static void test_tier2_indirect_texture_before_resource_id() {
++    id<MTLDevice> dev = nm_v2_create_host_test_device();
++    id<MTLFunction> vs = make_synthetic_ir3_function(dev, @"direct_vs", MTLFunctionTypeVertex);
++    auto pipeline = [&](NSString *name, uint64_t sample) {
++        id<MTLFunction> fs = make_synthetic_ir3_function(dev, name, MTLFunctionTypeFragment);
++        uint64_t code[16] = {sample, 0x0300000000000000ULL};
++        Ivar iv = class_getInstanceVariable(object_getClass(fs), "_ir3Bytecode");
++        assert(iv);
++        object_setIvar(fs, iv, [NSData dataWithBytes:code length:sizeof(code)]);
++        return make_reflected_pipeline(dev, vs, fs);
++    };
++    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++    rp.colorAttachments[0].texture = make_private_rgba8_64(dev);
++    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
++    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLCommandQueue> queue = [dev newCommandQueue];
++    id<MTLCommandBuffer> cb = [queue commandBuffer];
++    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++    auto draw = [&](id<MTLRenderPipelineState> state) {
++        [enc setRenderPipelineState:state];
++        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++        Ivar iv = class_getInstanceVariable(object_getClass(enc), "_tier2HeapsBound");
++        assert(iv);
++        BOOL bound = NO;
++        memcpy(&bound, (const uint8_t *)(__bridge const void *)enc + ivar_getOffset(iv), sizeof(bound));
++        return bound;
++    };
++    // CAT5 sam.3d.s2en.nonuniform with the sampler base in a1.x.
++    constexpr uint64_t sample = 0xa0c9071874080003ULL;
++    assert(!draw(pipeline(@"direct_fs", (sample & ~(1ULL << 19)) | (1ULL << 47))));
++    assert(!draw(pipeline(@"legacy_fs", sample & ~(7ULL << 29))));
++    assert(draw(pipeline(@"indirect_fs", sample)));
++    [enc endEncoding];
++    [cb commit];
++    [cb waitUntilCompleted];
++    assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++    printf("PASS: indirect texture heaps bound before the first resource ID\n");
++}
++
+ // Adreno 740 has no bounds register for SP_*_BINDLESS_BASE: a shader that reads a descriptor slot
+ // nothing is bound to (an optional sampler, a texture the app leaves nil) reads whatever lies at that
+ // offset. The graphics slice must cover every slot the shader's reflection names, so such a read hits
+@@ -1533,6 +1577,48 @@ static void test_imagefilter_library_spi_fails_cleanly(id<MTLDevice> dev) {
+ }
+ 
+ #if !defined(NM_V2_NO_AIR_COMPILER)
++static void test_library_absolute_path_url(id<MTLDevice> dev) {
++    using namespace nm_test_fixture;
++    const auto bytes = build_synthetic_mtlb({{"scale", 2, kBcSiblingV1, sizeof(kBcSiblingV1)}});
++    NSString *name = [NSUUID.UUID.UUIDString stringByAppendingString:@" test.metallib"];
++    NSURL *file = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:name]];
++    NSURL *path = [NSURL URLWithString:[file.path stringByAddingPercentEncodingWithAllowedCharacters:
++                                                   NSCharacterSet.URLPathAllowedCharacterSet]];
++    assert(!path.scheme && [path.path isEqualToString:file.path]);
++    assert([[NSData dataWithBytes:bytes.data() length:bytes.size()] writeToURL:file atomically:YES]);
++    for (NSURL *url in @[path, file]) {
++        NSError *error = nil;
++        id<MTLLibrary> lib = [dev newLibraryWithURL:url error:&error];
++        assert(lib && !error);
++        id<MTLFunction> fn = [lib newFunctionWithName:@"scale"];
++        assert(fn && fn.functionType == MTLFunctionTypeKernel);
++    }
++    assert([NSFileManager.defaultManager removeItemAtURL:file error:nil]);
++    printf("PASS: metallib lookup accepts absolute paths and file URLs\n");
++}
++
++static void test_imagefilter_stitch_destination(id<MTLDevice> dev) {
++    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
++                    @"namespace coreimage { struct Destination { float2 c; }; }\n"
++                    @"[[stitchable]] float4 nm_ci_color(float4 im, coreimage::Destination _dst) "
++                    @"{ return float4(im.bgr, im.a); }\n";
++    NSError *err = nil;
++    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
++    if (!lib) {
++        printf("SKIP: Core Image destination reflection (no MSL compiler: %s)\n",
++               err.localizedDescription.UTF8String ?: "-");
++        return;
++    }
++    id fn = [lib newFunctionWithName:@"nm_ci_color"];
++    NSArray<id<MTLBinding>> *args = ((id (*)(id, SEL))objc_msgSend)(fn, sel_registerName("arguments"));
++    NSArray *bindings = ((id (*)(id, SEL))objc_msgSend)(fn, sel_registerName("bindings"));
++    assert([bindings isEqualToArray:args]);
++    assert(args.count == 2);
++    assert([args[0].name isEqualToString:@"im"] && args[0].type == 18);
++    assert([args[1].name isEqualToString:@"_dst"] && args[1].type == 29);
++    printf("PASS: Core Image stitch reflection retains implicit destination alongside the sample\n");
++}
++
+ // Request 5 end to end (needs the air-to-nir build and the host's MTLCompiler service): two stitchable functions
+ // compiled from source are linked into ciKernelMain, as CoreImage's legacy filter graphs are.
+ static void test_imagefilter_request5_links_ci_kernel_main(id<MTLDevice> dev) {
+@@ -5355,11 +5441,14 @@ int main() {
+         NMV2_RUN_TEST(test_preloaded_and_compile_option_libraries_link, dev);
+         NMV2_RUN_TEST(test_library_specialized_function_cache, dev);
+         NMV2_RUN_TEST(test_shared_texture_handle_roundtrip, dev);
++        NMV2_RUN_TEST(test_tier2_indirect_texture_before_resource_id);
+         NMV2_RUN_TEST(test_bindless_slice_covers_reflected_slots, dev);
+         NMV2_RUN_TEST(test_pipeline_reflection_reported, dev);
+         NMV2_RUN_TEST(test_imagefilter_compute_pipeline_links_through_driver_library, dev);
+         NMV2_RUN_TEST(test_imagefilter_library_spi_fails_cleanly, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
++        NMV2_RUN_TEST(test_library_absolute_path_url, dev);
++        NMV2_RUN_TEST(test_imagefilter_stitch_destination, dev);
+         NMV2_RUN_TEST(test_imagefilter_request5_links_ci_kernel_main, dev);
+ #endif
+         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);

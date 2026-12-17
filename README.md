@@ -13,13 +13,13 @@
 | **双系统菜单** | `kShimC` 图形菜单：第一项 `Android`，第二项 `macOS` |
 | **运行内存** | **`15.03 GB`** 可用（彻底解决 16GB 机型在双系统下回退 6.46GB 问题） |
 | **磁盘空间** | **`455 GiB`** APFS Data 卷（适配 1TB 机型拆分 512GB 给 macOS） |
-| **图形加速** | 原生 **`NativeMetal`（`NativeAdrenoMetalV2` `aaaa1f9b`）**，启用 A740 `1x SYSMEM` 默认路由 + 内置 308 条预编译 `.nmir3` 着色器缓存，120Hz 帧准时率达 **97.0%** |
+| **图形加速** | 原生 **`NativeMetal`（`NativeAdrenoMetalV2` `9ab2d5a` + 3 组通用 Metal 修复）**，含 PR #74 并发 Binning/无锁提交 + PR #75 120Hz `WindowServer` 卸载 + **332** 条预编译 `.nmir3` 着色器缓存，`direct scanout` 0 等待延迟（`waits>=8ms = 0`） |
 | **存储与内核** | 原生 UFS 顺序写入 **747.5 MB/s**；合入上游 PR #366 去除内核开发态跟踪与 UBSan 开销；ARMv8 硬件加密 **7/7** 全开 |
 | **音频驱动** | 编译新版 **`ShengAudio.driver`** + `audio=4`，扬声器正常、`coreaudiod` 0% 占用 |
 | **硬件识别** | 芯片显示 **`Qualcomm Snapdragon 8 Gen 2`** + 合规 10 位 Mac 序列号 |
 | **网络与无线** | Wi-Fi（WCN7850）正常、开启 **`awdl0`**（AirDrop 接口）、蓝牙正常 |
 | **开机与重启** | 秒进桌面（解决 12 分钟黑屏卡顿）、1 秒自动引导、无刷屏日志、正常重启回双系统菜单 |
-| **电源管理** | 启用 `platform-sleep=1`，支持自动息屏（如 5 分钟）与休眠（如 30 分钟） |
+| **电源管理** | 短按电源键真休眠（PR #154）、蓝牙/USB 睡眠静默（PR #189/#190），搭配 `com.mi6spro.tune.plist` 开启熄屏面板断偏置电、Wi-Fi ASPM L1/MHI M3 与 UFS AH8 节能 |
 
 ---
 
@@ -82,6 +82,13 @@
   1. 应用 [0004-macos-perf-strip-dev-overhead.patch](patches/UniXNU/0004-macos-perf-strip-dev-overhead.patch)（上游 `UniXNU` PR #366）并以 `CONFIG_XNU_UBSAN_MINIMAL_RUNTIME="DEBUG"` 编译内核；
   2. 将 `NativeMetal` 升级至上游 `aaaa1f9b`（PR #73），从实机提取桌面核心框架 `*.metallib` 传入 `build-native-metal-plugin.py --os-root` 离线预编译 308 条 `.nmir3` 缓存并清理旧版 `m2v` `Shader Cache.app`。
 
+### 13. 待机耗电优化与已验证避坑（v11-clean）
+- **原因**：PR #183 的待机省电开关默认全部为 `0`，且 macOS 27.3 存在 350ms 电源键防抖导致短按电源键无法触发真休眠，同时蓝牙/USB 控制器待机未静默。
+- **解法**：
+  1. 应用 [0004-sleep-suite-pr154-pr189-pr190.patch](patches/UniXNU-sheng/0004-sleep-suite-pr154-pr189-pr190.patch) 并同步 `QcomDwc3` 至 `aba651f`（短按电源键真休眠 + 蓝牙/USB 睡眠静默与唤醒恢复）；
+  2. 安装 [com.mi6spro.tune.plist](configs/com.mi6spro.tune.plist) 到 `/Library/LaunchDaemons/`，开机自动启用 `kern.unixnu_panel_bias_sleep=1`（熄屏断面板偏置电）、`kern.unixnu_wifi_sleep_off=2`（Wi-Fi MHI M3）、`kern.unixnu_wifi_aspm=1`（PCIe ASPM L1）与 `kern.unixnu_ufs_ah8=1`（UFS 自动休眠）；
+  3. **避坑**：切勿开启 `kern.unixnu_sleep_psci=1`（易触发 SM8550 集群挂起看门狗复位进 fastboot）或 `gpu-ifpc=1`（易在桌面首次合成时挂死 GPU）；同步 `VROOTKEY` 时务必复制完整 **395 字节** `_verified_root_key` 公钥块。
+
 ---
 
 ## 仓库目录结构
@@ -91,7 +98,8 @@ mi6spro/
 ├── README.md                                  # 本说明文档
 ├── configs/
 │   ├── unixnu.toml                            # 静默快启配置文件（timeout=1, 无刷屏, audio=4, dyld-align16k=1, sshd）
-│   └── com.mi6spro.maxvnodes.plist            # 开机把 kern.maxvnodes 提到 98304
+│   ├── com.mi6spro.maxvnodes.plist            # 开机把 kern.maxvnodes 提到 98304
+│   └── com.mi6spro.tune.plist                 # 开机开启待机省电参数与 80% 充电保护
 ├── docs/
 │   ├── COMPONENT_VERSIONS.md                  # 当前实机安装包的组件版本与补丁应用顺序
 │   ├── BUILD_GUIDE.md                         # 从零编译与打包指南
