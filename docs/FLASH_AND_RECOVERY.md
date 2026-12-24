@@ -11,16 +11,18 @@
 ```bash
 fastboot reboot-bootloader
 sleep 8
-fastboot boot boot_a-dualboot-huanmeng-16g-455g.img
+fastboot boot boot_a-dualboot-huanmeng-16g-455g-v14.img
 ```
 
 验证清单：
 - [ ] 双系统菜单正常显示 `Android` 与 `macOS`
 - [ ] 选择 `macOS` 后约 1 秒自动进入桌面（无 12 分钟黑屏等待）
 - [ ] 「关于本机」内存显示 ~`15.03 GB`、芯片显示 `Qualcomm Snapdragon 8 Gen 2`
-- [ ] 磁盘容量与预设一致（如 512GB 分区约 `455 GiB`）
-- [ ] 扬声器有声音、Wi-Fi 正常、`awdl0` 存在
+- [ ] 磁盘容量与预设一致（512GB 分区约 `455 GiB`）
+- [ ] 扬声器有声音、Wi-Fi 正常、蓝牙/键盘正常、iCloud 正常
+- [ ]（v14）`Apps.app` 列表完整显示第三方 App 与 Safari（4/4 `text-fixups` 生效）
 - [ ] 在 macOS 中点击「重新启动」能回到双系统菜单，而不是直接掉进 Fastboot
+- [ ] 建议刷完重启后**先拔掉连接电脑的 USB-C 线**再进 macOS，避免 `QcomDwc3Xdci` 开机枚举卡死
 
 ---
 
@@ -32,11 +34,18 @@ fastboot boot boot_a-dualboot-huanmeng-16g-455g.img
 # 检查当前槽位（一般为 a）
 fastboot getvar current-slot
 
-# 刷入双系统引导到 boot_a，单系统备用引导到 boot_b
-fastboot flash boot_a boot_a-dualboot-huanmeng-16g-455g.img
-fastboot flash boot_b sheng-huanmeng-16g-455g.img
+# 刷入双系统引导到 boot_a，单系统备用引导到 boot_b（v14）
+fastboot flash boot_a boot_a-dualboot-huanmeng-16g-455g-v14.img
+fastboot flash boot_b sheng-huanmeng-16g-455g-v14.img
 fastboot reboot
 ```
+
+### 当前版本镜像校验（v14，2026-12-21）
+- `boot_a-dualboot-huanmeng-16g-455g-v14.img`（`128,356,352` B）
+  - SHA256：`fd22e21623f552a2a778f20d5228d39569c574b7b63c792d6fc308b2789f3ea7`
+- `sheng-huanmeng-16g-455g-v14.img`（`77,230,080` B）
+  - SHA256：`ad6850710683e5a78dc5c253e0fa0aa0f2405fb7b6d253eb90734af94b38d6bf`
+- 刷前可用 `python3 scripts/verify_boot_images.py --boot-a ... --boot-b ...` 复核 `KPMF` 双系统表与 `UNXNFAT1` 一致性。
 
 > **重要提示**：
 > - 更新引导镜像后，开机选 `macOS` 时**直接选第一项 `Boot`**（或等待 1 秒自动引导）即可，**不要**选第二项 `Initialize macOS Data and boot`，否则会清空重构 macOS 的 Data 卷。

@@ -10,7 +10,7 @@
     <string>-w</string>
     <string>kern.unixnu_charge_limit=80</string>
     <string>kern.unixnu_ufs_ah8=0</string>
-    <string>kern.unixnu_wifi_aspm=1</string>
+    <string>kern.unixnu_wifi_aspm=0</string>
     <string>kern.unixnu_wifi_sleep_off=2</string>
     <string>kern.unixnu_panel_bias_sleep=1</string>
   </array>

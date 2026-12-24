@@ -1,5 +1,7 @@
 # v13-r4 Native 16 KiB Build & Verification (Xiaomi Pad 6S Pro 16GB + 1TB)
 
+> **历史记录**：当前实机版本已升级至 **`v14`**，见 [v14-16k-verification.md](v14-16k-verification.md)。本页 `v13-r4` 当时仍开启 `dpu-ubwc=2`、`disp-standby=3`、`platform-sleep=1`、`awdl=1`、`ufs_ah8=1`、`wifi_aspm=1`，后续排错发现这些参数会导致掉帧、UFS 假死或桌面冻死；最终稳定组合为 `v13-r6`（关闭上述项）并作为 `v14` 底座。
+
 Date: 2026-12-20
 
 ## Summary
