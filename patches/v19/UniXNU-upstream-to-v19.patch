@@ -1,0 +1,756 @@
+diff --git a/patches/xnu-12377/arm64-daemon-ecore-pinning.patch b/patches/xnu-12377/arm64-daemon-ecore-pinning.patch
+new file mode 100644
+index 00000000..92bd7383
+--- /dev/null
++++ b/patches/xnu-12377/arm64-daemon-ecore-pinning.patch
+@@ -0,0 +1,145 @@
++--- a/osfmk/kern/sched_clutch.c
+++++ b/osfmk/kern/sched_clutch.c
++@@ -5591,9 +5591,115 @@
++  * expired tracking used by stir-the-pot, as the thread
++  * is unblocking.
++  */
+++#if CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
+++/*
+++ * Opt-in daemon E-core placement (boot-arg sched-daemon-ecore=0|1|2, default 0).
+++ *   0  disabled (stock behavior)
+++ *   1  move TH_BUCKET_SHARE_DF of interactive/standard/background launchd daemons to E
+++ *   2  also include adaptive daemons
+++ * Higher QoS buckets, inherited priorities, applications, drivers, and kernel groups stay untouched.
+++ */
+++extern struct thread_group *task_coalition_get_thread_group(task_t task);
+++static uint32_t sched_daemon_ecore_cached;
+++
+++static uint32_t
+++sched_daemon_ecore_level(void)
+++{
+++	uint32_t state = os_atomic_load(&sched_daemon_ecore_cached, relaxed);
+++	if (state == 0) {
+++		uint32_t level = 0;
+++		(void)PE_parse_boot_argn("sched-daemon-ecore", &level, sizeof(level));
+++		if (level > 2) {
+++			level = 2;
+++		}
+++		state = level + 1u;
+++		os_atomic_store(&sched_daemon_ecore_cached, state, relaxed);
+++	}
+++	return state - 1u;
+++}
+++
+++static pset_id_t
+++sched_daemon_ecore_pset_for_type(pset_type_t want)
+++{
+++	for (pset_id_t id = 0; id < sched_num_psets; id++) {
+++		processor_set_t pset = pset_for_id(id);
+++		if (pset != PROCESSOR_SET_NULL && pset->pset_type == want) {
+++			return id;
+++		}
+++	}
+++	return PSET_ID_INVALID;
+++}
+++
+++static int
+++sched_daemon_ecore_wanted(uint32_t apptype, uint32_t level)
+++{
+++	if (level == 0) {
+++		return 0;
+++	}
+++	switch (apptype) {
+++	case TASK_APPTYPE_DAEMON_INTERACTIVE:
+++	case TASK_APPTYPE_DAEMON_STANDARD:
+++	case TASK_APPTYPE_DAEMON_BACKGROUND:
+++		return 1;
+++	case TASK_APPTYPE_DAEMON_ADAPTIVE:
+++		return level >= 2 ? 1 : 0;
+++	case TASK_APPTYPE_NONE:
+++		return -1;
+++	default:
+++		return 0;
+++	}
+++}
+++
+++static void
+++sched_daemon_ecore_update(thread_t thread)
+++{
+++	const uint32_t level = sched_daemon_ecore_level();
+++	if (level == 0 || thread->th_sched_bucket != TH_BUCKET_SHARE_DF) {
+++		return;
+++	}
+++	const pset_id_t e_id = sched_daemon_ecore_pset_for_type(PSET_AMP_E);
+++	const pset_id_t p_id = sched_daemon_ecore_pset_for_type(PSET_AMP_P);
+++	if (e_id == PSET_ID_INVALID || p_id == PSET_ID_INVALID) {
+++		return;
+++	}
+++	struct thread_group *group = thread->thread_group;
+++	task_t task = get_threadtask(thread);
+++	if (group == NULL || task == TASK_NULL ||
+++	    thread_group_get_id(group) <= THREAD_GROUP_CELLULAR ||
+++	    task_coalition_get_thread_group(task) != group) {
+++		return;
+++	}
+++	sched_clutch_bucket_group_t bucket = &sched_clutch_for_thread(thread)->sc_clutch_groups[TH_BUCKET_SHARE_DF];
+++	const pset_id_t now = os_atomic_load(&bucket->scbg_preferred_pset, relaxed);
+++	int wanted = sched_daemon_ecore_wanted(task->requested_policy.trp_apptype, level);
+++	if (wanted > 0 && (thread_group_get_flags(group) & THREAD_GROUP_FLAGS_APPLICATION)) {
+++		wanted = 0;
+++	}
+++	if (wanted < 0 || (wanted > 0) == (now == e_id)) {
+++		return;
+++	}
+++	os_atomic_store(&bucket->scbg_preferred_pset, wanted ? e_id : p_id, relaxed);
+++}
+++
+++static bool
+++sched_daemon_ecore_stays(processor_set_t preferred, processor_set_t target, sched_bucket_t bucket)
+++{
+++	if (sched_daemon_ecore_level() == 0 ||
+++	    preferred->pset_type != PSET_AMP_E || target->pset_type != PSET_AMP_P) {
+++		return false;
+++	}
+++	return pset_is_recommended(preferred) &&
+++	       os_atomic_load(&preferred->pset_runnable_depth[bucket], relaxed) <
+++	       (uint32_t)pset_available_cpu_count(preferred);
+++}
+++#endif /* CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS */
+++
++ static uint32_t
++ sched_edge_run_count_incr(thread_t thread)
++ {
+++#if CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
+++	sched_daemon_ecore_update(thread);
+++#endif
++ 	uint32_t new_count = sched_clutch_run_incr(thread);
++ 	/* Thread is unblocking and so resets its quantum tracking */
++ 	thread->th_expired_quantum_on_lower_core = false;
++@@ -5909,6 +6015,11 @@
++ 	if (edge.sce_migration_allowed == false) {
++ 		return false;
++ 	}
+++#if CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
+++	if (sched_daemon_ecore_stays(preferred_pset, dst_pset, thread->th_sched_bucket)) {
+++		return false;
+++	}
+++#endif
++ 	uint32_t dst_load = shared_rsrc_thread ? (uint32_t)sched_edge_pset_cluster_shared_rsrc_load(dst_pset, shared_rsrc_type) : sched_edge_pset_load_metric(dst_pset, thread->th_sched_bucket);
++ 	if (dst_load == 0
++ #if CONFIG_SCHED_PERF_ISLANDS
++@@ -6561,6 +6672,14 @@
++ 			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++ 				/* Set tunables for an edge based on the pset types at either ends of it */
++ 				sched_clutch_edge edge_config = edge_config_defaults[src_pset->pset_type][dst_pset->pset_type];
+++#if CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
+++				if (sched_daemon_ecore_level() > 0 &&
+++				    src_pset->pset_type == PSET_AMP_E &&
+++				    dst_pset->pset_type == PSET_AMP_P &&
+++				    bucket <= TH_BUCKET_SHARE_DF) {
+++					edge_config = weighted_spill;
+++				}
+++#endif
++ #if HAS_MCORE && CONFIG_SCHED_PERF_ISLANDS
++ 				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
++ 					if (bucket == TH_BUCKET_SHARE_BG) {
+diff --git a/patches/xnu-12377/arm64e-ioservicepm-active-and-overrides.patch b/patches/xnu-12377/arm64e-ioservicepm-active-and-overrides.patch
+new file mode 100644
+index 00000000..8e24b03c
+--- /dev/null
++++ b/patches/xnu-12377/arm64e-ioservicepm-active-and-overrides.patch
+@@ -0,0 +1,90 @@
++--- a/iokit/Kernel/IOServicePM.cpp
+++++ b/iokit/Kernel/IOServicePM.cpp
++@@ -346,6 +346,23 @@
++ //
++ // Initialize power management.
++ //*********************************************************************************
+++
+++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+++extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+++static bool
+++unixnuLegacyPmInterest(void)
+++{
+++	static uint32_t cached;
+++	uint32_t state = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+++	if (!state) {
+++		unsigned legacy = 0;
+++		PE_parse_boot_argn("pm-legacy-interest", &legacy, sizeof(legacy));
+++		state = legacy ? 2u : 1u;
+++		__atomic_store_n(&cached, state, __ATOMIC_RELAXED);
+++	}
+++	return state == 2u;
+++}
+++#endif
++ 
++ void
++ IOService::PMinit( void )
++@@ -507,8 +524,14 @@
++ 		assert(fDriverCallEntry);
++ 
++ 		// Check for powerChangeDone override.
+++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+++		if ((!unixnuLegacyPmInterest() && !IS_ROOT_DOMAIN) ||
+++		    OSMemberFunctionCast(void (*)(void),
+++		    getResourceService(), &IOService::powerChangeDone) !=
+++#else
++ 		if (OSMemberFunctionCast(void (*)(void),
++ 		    getResourceService(), &IOService::powerChangeDone) !=
+++#endif
++ 		    OSMemberFunctionCast(void (*)(void),
++ 		    this, &IOService::powerChangeDone)) {
++ 			fPCDFunctionOverride = true;
++@@ -666,6 +689,12 @@
++ {
++ 	IOPlatformExpert *  platform;
++ 
+++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+++	if (!unixnuLegacyPmInterest() && metaCast("AppleUSBHostPort") &&
+++	    addPowerChild(driver) == kIOReturnSuccess) {
+++		return;
+++	}
+++#endif
++ 	platform = getPlatform();
++ 	assert(platform != NULL);
++ 	platform->PMRegisterDevice(this, driver);
++@@ -1338,7 +1367,11 @@
++ 
++ 		root = getPlatform()->getProvider();
++ 		assert(root);
+++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+++		if (!root || !unixnuLegacyPmInterest() ||
+++#else
++ 		if (!root ||
+++#endif
++ 		    ((OSMemberFunctionCast(void (*)(void),
++ 		    root, &IOService::powerStateDidChangeTo)) !=
++ 		    ((OSMemberFunctionCast(void (*)(void),
++@@ -9035,6 +9068,7 @@
++ 		return false;
++ 	}
++ 
+++	flags |= kActive;
++ 	queue_init(&fQueue);
++ 	fLock = IOLockAlloc();
++ 	return fLock != NULL;
++@@ -9148,6 +9182,7 @@
++ 		return false;
++ 	}
++ 
+++	flags |= kActive;
++ 	queue_init(&fWorkQueue);
++ 
++ 	fInvokeAction  = invoke;
++@@ -9397,6 +9432,7 @@
++ 		return false;
++ 	}
++ 
+++	flags |= kActive;
++ 	queue_init(&fQueue);
++ 	return true;
++ }
+diff --git a/scripts/build-boot-runtime.py b/scripts/build-boot-runtime.py
+index 159297b7..f0b60deb 100644
+--- a/scripts/build-boot-runtime.py
++++ b/scripts/build-boot-runtime.py
+@@ -297,6 +297,40 @@ ICON_CACHE_FUNCTION = r"""restart_icon_services() {
+     done
+ }
+ 
++icon_cache_identity() (
++    build_file=$1
++    snap=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/.gpu-build.XXXXXXXX") || exit 1
++    trap '/bin/rm -f "$snap"' EXIT
++    /bin/cat -- "$build_file" > "$snap" || exit 1
++    # Validate strict RFC 8259 UTF-8 single JSON object via JavaScriptCore
++    # (rejects NaN, +1, 1., .2, 01, trailing commas, raw NUL, bad UTF-8, UTF-16),
++    # while allowing valid \u0000 and 1e400; then canonicalize with jq -ceS -s.
++    /usr/bin/osascript -l JavaScript -e '
++        ObjC.import("Foundation");
++        function run(argv) {
++            var d = $.NSData.dataWithContentsOfFile(argv[0]);
++            if (d.isNil()) throw new Error("read failed");
++            var s = $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding);
++            if (s.isNil()) throw new Error("invalid utf8");
++            var raw = ObjC.unwrap(s);
++            if (raw.indexOf("\0") !== -1) throw new Error("raw nul");
++            var o = JSON.parse(raw);
++            if (o === null || typeof o !== "object" || Array.isArray(o)) throw new Error("not object");
++        }
++    ' -- "$snap" >/dev/null 2>&1 || exit 1
++    canonical=$(/usr/bin/jq -ceS '
++        if length != 1 or (.[0] | type) != "object" then error("expected single JSON object") else .[0] end
++        | . as $o
++        | ["driver","driver_rev","mesa_compiler_commit","build_mode","target","air_cache_tar_sha256"] as $keys
++        | if ($keys | any(. as $k | $o | has($k)))
++          then reduce $keys[] as $k ({}; if ($o | has($k)) then . + {($k): $o[$k]} else . end)
++          else $o
++          end
++    ' -s -- "$snap" 2>/dev/null) || exit 1
++    [ -n "$canonical" ] || exit 1
++    printf '%s\n' "$canonical" | /usr/bin/shasum -a 256
++)
++
+ clear_stale_icon_caches() (
+     root=$1
+     build="$root/System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
+@@ -304,7 +338,7 @@ clear_stale_icon_caches() (
+     state="$root/private/var/db/unixnu"
+     marker="$state/icon-cache-build"
+     [ -f "$build" ] || exit 0
+-    identity=$(/usr/bin/shasum -a 256 < "$build") || exit 1
++    identity=$(icon_cache_identity "$build") || exit 1
+     [ "$identity" != "$(/bin/cat "$marker" 2>/dev/null)" ] || exit 0
+     [ ! -d "$marker" ] || exit 1
+     /bin/mkdir -p "$state" || exit 1
+diff --git a/scripts/build-native-metal-plugin.py b/scripts/build-native-metal-plugin.py
+index f45bb2af..952c2134 100755
+--- a/scripts/build-native-metal-plugin.py
++++ b/scripts/build-native-metal-plugin.py
+@@ -902,6 +902,8 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
+     driver_rev = 'unknown'
+     if (source / '.git').exists():
+         driver_rev = capture(['git', '-C', source, 'rev-parse', 'HEAD'])
++        if capture(['git', '-C', source, 'status', '--porcelain', '--untracked-files=no']):
++            driver_rev += '-dirty'
+     elif (source / '.driver-rev').is_file():
+         driver_rev = (source / '.driver-rev').read_text().strip()
+ 
+diff --git a/scripts/touch-coalesce/TouchCoalesce.hpp b/scripts/touch-coalesce/TouchCoalesce.hpp
+new file mode 100644
+index 00000000..a53563c6
+--- /dev/null
++++ b/scripts/touch-coalesce/TouchCoalesce.hpp
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Generic HID digitizer report coalescing filter.
++//
++// High-rate touch controllers (e.g. 240-480 Hz) can starve compositors that run
++// gesture recognition and rendering on a single thread. This filter:
++//   1. Delivers contact-set changes (down, lift, ID/state change) immediately.
++//   2. Drops stationary jitter within `deadband` coordinate units of the last
++//      delivered report.
++//   3. Rate-limits pure movement reports to `rateHz` (0 = unlimited), retaining
++//      only the newest held frame until the interval elapses.
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++template <size_t ReportBytes, size_t SlotOffset = 1, size_t SlotStride = 6,
++          size_t CountOffset = ReportBytes - 1>
++struct TouchCoalesce {
++    static_assert(ReportBytes > CountOffset, "CountOffset out of range");
++    static_assert(SlotStride >= 6, "SlotStride must hold flags, id, x(u16), y(u16)");
++
++    enum Action { Drop, Deliver, Hold };
++
++    struct Stats {
++        uint64_t frames;
++        uint64_t delivered;
++        uint64_t stillDropped;
++        uint64_t held;
++        uint64_t flushed;
++        uint64_t contactChanges;
++    };
++
++    uint8_t sent[ReportBytes] = {};
++    uint8_t held[ReportBytes] = {};
++    bool haveSent = false;
++    bool haveHeld = false;
++    uint64_t lastNs = 0;
++    uint64_t holdNs = 0;
++
++    static void bump(volatile uint64_t *slot) {
++        if (slot) {
++            __atomic_add_fetch(slot, 1ull, __ATOMIC_RELAXED);
++        }
++    }
++
++    static bool sameContacts(const uint8_t *a, const uint8_t *b) {
++        const uint8_t count = a[CountOffset];
++        if (count != b[CountOffset]) {
++            return false;
++        }
++        if (SlotOffset + size_t(count) * SlotStride > ReportBytes) {
++            return false;
++        }
++        for (size_t i = 0; i < count; ++i) {
++            const size_t at = SlotOffset + i * SlotStride;
++            if (a[at] != b[at] || a[at + 1] != b[at + 1]) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    static unsigned maxDistance(const uint8_t *a, const uint8_t *b) {
++        const uint8_t count = a[CountOffset];
++        unsigned most = 0;
++        for (size_t i = 0; i < count; ++i) {
++            for (size_t axis = 0; axis < 2; ++axis) {
++                const size_t at = SlotOffset + 2 + i * SlotStride + 2 * axis;
++                const unsigned u = unsigned(a[at]) | (unsigned(a[at + 1]) << 8);
++                const unsigned v = unsigned(b[at]) | (unsigned(b[at + 1]) << 8);
++                const unsigned d = u > v ? u - v : v - u;
++                if (d > most) {
++                    most = d;
++                }
++            }
++        }
++        return most;
++    }
++
++    static uint64_t intervalNs(unsigned rateHz) {
++        return rateHz ? 1000000000ull / rateHz : 0;
++    }
++
++    void remember(const uint8_t *report, uint64_t nowNs, Stats *stats) {
++        for (size_t i = 0; i < ReportBytes; ++i) {
++            sent[i] = report[i];
++        }
++        haveSent = true;
++        haveHeld = false;
++        lastNs = nowNs;
++        if (stats) {
++            bump(&stats->delivered);
++        }
++    }
++
++    void reset() {
++        haveSent = false;
++        haveHeld = false;
++    }
++
++    Action offer(const uint8_t *report, uint64_t nowNs, unsigned rateHz,
++                 unsigned deadband, Stats *stats = nullptr) {
++        if (stats) {
++            bump(&stats->frames);
++        }
++        if (!haveSent || !sameContacts(report, sent)) {
++            if (stats) {
++                bump(&stats->contactChanges);
++            }
++            remember(report, nowNs, stats);
++            return Deliver;
++        }
++        if (maxDistance(report, sent) <= deadband) {
++            haveHeld = false;
++            if (stats) {
++                bump(&stats->stillDropped);
++            }
++            return Drop;
++        }
++        const uint64_t step = intervalNs(rateHz);
++        if (!step || nowNs - lastNs >= step) {
++            remember(report, nowNs, stats);
++            return Deliver;
++        }
++        for (size_t i = 0; i < ReportBytes; ++i) {
++            held[i] = report[i];
++        }
++        haveHeld = true;
++        holdNs = lastNs + step;
++        if (stats) {
++            bump(&stats->held);
++        }
++        return Hold;
++    }
++
++    // Deliver the newest held movement frame once its interval elapses, even if
++    // the controller stops sending reports.
++    bool flush(uint64_t nowNs, unsigned rateHz, uint8_t (&out)[ReportBytes],
++               Stats *stats = nullptr) {
++        const uint64_t step = intervalNs(rateHz);
++        if (!haveHeld || (step && nowNs - lastNs < step)) {
++            return false;
++        }
++        for (size_t i = 0; i < ReportBytes; ++i) {
++            out[i] = held[i];
++        }
++        remember(held, nowNs, stats);
++        if (stats) {
++            bump(&stats->flushed);
++        }
++        return true;
++    }
++
++    uint64_t dueNs() const {
++        return haveHeld ? holdNs : 0;
++    }
++};
+diff --git a/tests/build/test_icon_cache_job.py b/tests/build/test_icon_cache_job.py
+index b3f9c47a..d1b117aa 100644
+--- a/tests/build/test_icon_cache_job.py
++++ b/tests/build/test_icon_cache_job.py
+@@ -187,5 +187,149 @@ class IconCacheJob(unittest.TestCase):
+         self.assertEqual(res_one.returncode, 0, f'stderr={res_one.stderr!r}')
+         self.assertTrue((self.root / STAMP).read_text().strip())
+ 
++    def test_ignores_unstable_binary_hash_and_reordering_but_invalidates_semantic_fields(self):
++        import json
++        base = {
++            'driver': 'NativeAdrenoMetalV2',
++            'driver_rev': '2fae0f52b038b81b7ad6a103e4c556c476a483f9',
++            'mesa_compiler_commit': '85fda3b36405bcaea8bffc64aa4f2651dc90770d',
++            'build_mode': 'release',
++            'target': 'macos27',
++            'air_cache_tar_sha256': 'adf04fdd4ef1a8d402f61f2d3a5e272bde2a32611b59a082dcbee6b6290da99a',
++            'unsigned_executable_sha256': 'd8340299' + '0' * 56,
++        }
++        self.stores()
++        self.build(json.dumps(base, indent=2) + '\n')
++        self.assertEqual(self.clear(), 0)
++        stamp1 = (self.root / STAMP).read_text().strip()
++
++        # Rebuilt binary hash + key order + whitespace change must NOT clear stores or rewrite stamp.
++        system, index, user, _, _ = self.stores()
++        reordered = dict(reversed(list(base.items())))
++        reordered['unsigned_executable_sha256'] = 'a3d80a68' + '1' * 56
++        reordered['linked_dylibs'] = ['/usr/lib/libSystem.B.dylib']
++        self.build(json.dumps(reordered))
++        self.assertEqual(self.clear(), 0)
++        self.assertTrue(system.exists() and index.exists() and user.exists())
++        self.assertEqual((self.root / STAMP).read_text().strip(), stamp1)
++
++        # Changing any semantic field (including -dirty on driver_rev) MUST clear stores and update stamp.
++        for key, value in [
++            ('driver', 'NativeAdrenoMetalV3'),
++            ('driver_rev', base['driver_rev'] + '-dirty'),
++            ('mesa_compiler_commit', 'deadbeef' + '0' * 32),
++            ('build_mode', 'debug'),
++            ('target', 'ipados27'),
++            ('air_cache_tar_sha256', 'cafebabe' + '0' * 56),
++        ]:
++            system, index, user, _, _ = self.stores()
++            changed = dict(base)
++            changed[key] = value
++            self.build(json.dumps(changed))
++            self.assertEqual(self.clear(), 0, key)
++            self.assertFalse(system.exists() or index.exists() or user.exists(), key)
++            self.assertNotEqual((self.root / STAMP).read_text().strip(), stamp1, key)
++            # Reset to base so each case compares against stamp1.
++            self.build(json.dumps(base))
++            self.assertEqual(self.clear(), 0, key)
++
++    def test_corrupt_gpu_build_json_fails_closed_without_clearing(self):
++        for label, bad in [
++            ('syntax', '{not-valid-json'),
++            ('empty', ''),
++            ('whitespace', ' \n\t '),
++            ('trailing-comma', '{"driver":"x",}'),
++            ('multi-doc', '{"driver":"x"}{"driver":"y"}'),
++            ('non-object', '["x"]'),
++            ('utf16', b'{"driver":"x"}'.decode('ascii').encode('utf-16')),
++            ('nan', '{"driver":NaN}'),
++            ('leading-zero', '{"driver":01}'),
++            ('embedded-nul', b'{"driver":"x"}\x00{"driver":"y"}'),
++            ('bad-utf8', b'{"driver":"\xff"}'),
++            ('plus-num', '{"driver":+1}'),
++            ('trailing-dot', '{"driver":1.}'),
++            ('leading-dot', '{"driver":.2}'),
++        ]:
++            system, index, user, _, _ = self.stores()
++            path = self.root / BUILD
++            path.parent.mkdir(parents=True, exist_ok=True)
++            if isinstance(bad, bytes):
++                path.write_bytes(bad)
++            else:
++                path.write_text(bad)
++            self.assertNotEqual(self.clear(), 0, label)
++            self.assertTrue(system.exists() and index.exists() and user.exists(), label)
++            self.assertFalse((self.root / STAMP).exists(), label)
++
++        # Valid RFC 8259 JSON with \u0000 and 1e400 MUST succeed.
++        for label, valid in [
++            ('escaped-nul', '{"driver":"x","meta":"\\u0000"}'),
++            ('large-exp', '{"driver":"x","meta":1e400}'),
++        ]:
++            self.build(valid)
++            self.assertEqual(self.clear(), 0, label)
++
++    def test_null_and_typed_semantic_values_distinguished(self):
++        import json
++        unseeded = {
++            'driver': 'NativeAdrenoMetalV2',
++            'driver_rev': '2fae0f52b038b81b7ad6a103e4c556c476a483f9',
++            'mesa_compiler_commit': '85fda3b36405bcaea8bffc64aa4f2651dc90770d',
++            'build_mode': 'release',
++            'target': 'macos27',
++            'air_cache_tar_sha256': None,
++            'unsigned_executable_sha256': '1' * 64,
++        }
++        # Valid JSON containing null must succeed.
++        self.stores()
++        self.build(json.dumps(unseeded))
++        self.assertEqual(self.clear(), 0)
++        stamps = {'null': (self.root / STAMP).read_text().strip()}
++        for label, val in [
++            ('missing', ...),
++            ('str-null', 'null'),
++            ('str-1', '1'),
++            ('int-1', 1),
++            ('float-1', 1.0),
++            ('float-eps', 1.0000000001),
++            ('bool-true', True),
++            ('str-true', 'true'),
++            ('newline-x', 'x'),
++            ('newline-x-nl', 'x\n'),
++            ('array-1', ['a']),
++            ('dict-a', {'a': 1}),
++        ]:
++            d = dict(unseeded)
++            if val is ...:
++                d.pop('air_cache_tar_sha256')
++            else:
++                d['air_cache_tar_sha256'] = val
++            self.stores()
++            self.build(json.dumps(d))
++            self.assertEqual(self.clear(), 0, label)
++            st = (self.root / STAMP).read_text().strip()
++            self.assertNotIn(st, stamps.values(), f'{label} collided with {stamps}')
++            stamps[label] = st
++
++        # Nested dict key order produces identical stamp.
++        d1 = dict(unseeded, air_cache_tar_sha256={'a': 1, 'b': 2})
++        d2 = dict(unseeded, air_cache_tar_sha256={'b': 2, 'a': 1})
++        self.build(json.dumps(d1))
++        self.assertEqual(self.clear(), 0)
++        s1 = (self.root / STAMP).read_text().strip()
++        self.build(json.dumps(d2))
++        self.assertEqual(self.clear(), 0)
++        self.assertEqual((self.root / STAMP).read_text().strip(), s1)
++
++        # Cross-field newline injection must NOT collide.
++        c1 = {'driver': 'x', 'driver_rev': '1', 'mesa_compiler_commit': 'y\ndriver_rev=string:z\nmesa_compiler_commit=string:t'}
++        c2 = {'driver': 'x\ndriver_rev=integer:1\nmesa_compiler_commit=string:y', 'driver_rev': 'z', 'mesa_compiler_commit': 't'}
++        self.build(json.dumps(c1))
++        self.assertEqual(self.clear(), 0)
++        sc1 = (self.root / STAMP).read_text().strip()
++        self.build(json.dumps(c2))
++        self.assertEqual(self.clear(), 0)
++        self.assertNotEqual((self.root / STAMP).read_text().strip(), sc1)
++
+ if __name__ == '__main__':
+     unittest.main()
+diff --git a/tests/build/test_touch_coalesce.cpp b/tests/build/test_touch_coalesce.cpp
+new file mode 100644
+index 00000000..ce7da4fb
+--- /dev/null
++++ b/tests/build/test_touch_coalesce.cpp
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++#include "TouchCoalesce.hpp"
++
++static constexpr size_t kReportBytes = 62;
++using Coalescer = TouchCoalesce<kReportBytes>;
++
++static void makeReport(uint8_t (&r)[kReportBytes], unsigned n, const unsigned *ids,
++                       const unsigned *state, const unsigned *x, const unsigned *y) {
++    std::memset(r, 0, sizeof(r));
++    r[0] = 0x1c;
++    for (unsigned i = 0; i < n; ++i) {
++        uint8_t *s = r + 1 + 6 * i;
++        s[0] = static_cast<uint8_t>(state[i]);
++        s[1] = static_cast<uint8_t>(ids[i]);
++        s[2] = static_cast<uint8_t>(x[i]);
++        s[3] = static_cast<uint8_t>(x[i] >> 8);
++        s[4] = static_cast<uint8_t>(y[i]);
++        s[5] = static_cast<uint8_t>(y[i] >> 8);
++    }
++    r[kReportBytes - 1] = static_cast<uint8_t>(n);
++}
++
++static void oneFinger(uint8_t (&r)[kReportBytes], unsigned x, unsigned y, unsigned state = 7) {
++    const unsigned id = 1;
++    makeReport(r, 1, &id, &state, &x, &y);
++}
++
++int main() {
++    Coalescer::Stats stats{};
++    const uint64_t ms = 1000000ull;
++
++    {   // Touch down delivered immediately; jitter within deadband dropped.
++        Coalescer c;
++        uint8_t r[kReportBytes];
++        oneFinger(r, 1000, 500);
++        assert(c.offer(r, 0, 120, 1, &stats) == Coalescer::Deliver);
++        assert(c.offer(r, 2 * ms, 120, 1, &stats) == Coalescer::Drop);
++        oneFinger(r, 1001, 499);
++        assert(c.offer(r, 4 * ms, 120, 1, &stats) == Coalescer::Drop);
++        oneFinger(r, 1000, 500);
++        assert(c.offer(r, 5 * ms, 120, 0, &stats) == Coalescer::Drop);
++    }
++    {   // Moves rate-limited to 120 Hz; newest held frame flushed when due.
++        Coalescer c;
++        uint8_t r[kReportBytes], out[kReportBytes];
++        oneFinger(r, 100, 100);
++        assert(c.offer(r, 0, 120, 1, &stats) == Coalescer::Deliver);
++        oneFinger(r, 110, 100);
++        assert(c.offer(r, 2 * ms, 120, 1, &stats) == Coalescer::Hold);
++        oneFinger(r, 120, 100);
++        assert(c.offer(r, 4 * ms, 120, 1, &stats) == Coalescer::Hold);
++        assert(c.dueNs() == 1000000000ull / 120);
++        assert(!c.flush(8 * ms, 120, out, &stats));
++        assert(c.flush(9 * ms, 120, out, &stats) && out[3] == 120 && !c.dueNs());
++        oneFinger(r, 130, 100);
++        assert(c.offer(r, 10 * ms, 120, 1, &stats) == Coalescer::Hold);
++        oneFinger(r, 140, 100);
++        assert(c.offer(r, 18 * ms, 120, 1, &stats) == Coalescer::Deliver);
++        oneFinger(r, 150, 100);
++        assert(c.offer(r, 18 * ms + 1, 0, 1, &stats) == Coalescer::Deliver);
++    }
++    {   // Lift supersedes held move and is delivered immediately.
++        Coalescer c;
++        uint8_t r[kReportBytes];
++        oneFinger(r, 100, 100);
++        c.offer(r, 0, 120, 1, &stats);
++        oneFinger(r, 140, 100);
++        assert(c.offer(r, 1 * ms, 120, 1, &stats) == Coalescer::Hold);
++        oneFinger(r, 140, 100, 4);
++        assert(c.offer(r, 2 * ms, 120, 1, &stats) == Coalescer::Deliver && !c.dueNs());
++    }
++    {   // Second finger is a contact change; moving back inside deadband clears held frame.
++        Coalescer c;
++        uint8_t r[kReportBytes];
++        oneFinger(r, 100, 100);
++        c.offer(r, 0, 120, 2, &stats);
++        const unsigned ids[2] = {1, 2}, st[2] = {7, 7}, x[2] = {100, 900}, y[2] = {100, 400};
++        makeReport(r, 2, ids, st, x, y);
++        assert(c.offer(r, 1 * ms, 120, 2, &stats) == Coalescer::Deliver);
++        const unsigned x2[2] = {100, 910};
++        makeReport(r, 2, ids, st, x2, y);
++        assert(c.offer(r, 2 * ms, 120, 2, &stats) == Coalescer::Hold);
++        makeReport(r, 2, ids, st, x, y);
++        assert(c.offer(r, 3 * ms, 120, 2, &stats) == Coalescer::Drop && !c.dueNs());
++        c.reset();
++        assert(c.offer(r, 4 * ms, 120, 2, &stats) == Coalescer::Deliver);
++    }
++    {   // 464 Hz swipe capped at 120 Hz.
++        Coalescer c;
++        uint8_t r[kReportBytes], out[kReportBytes];
++        unsigned delivered = 0;
++        uint64_t last = 0;
++        bool first = true;
++        for (unsigned i = 0; i < 464; ++i) {
++            const uint64_t now = i * (1000000000ull / 464);
++            oneFinger(r, 100 + i * 3, 900);
++            bool sent = c.offer(r, now, 120, 1, &stats) == Coalescer::Deliver ||
++                        c.flush(now, 120, out, &stats);
++            if (sent) {
++                assert(first || now - last >= 1000000000ull / 120);
++                first = false;
++                last = now;
++                ++delivered;
++            }
++        }
++        assert(delivered >= 110 && delivered <= 121);
++        std::printf("PASS 464 Hz swipe -> %u reports at 120 Hz cap\n", delivered);
++    }
++
++    assert(stats.frames && stats.delivered && stats.stillDropped &&
++           stats.held && stats.flushed && stats.contactChanges);
++    std::puts("PASS TouchCoalesce: all cases passed");
++    return 0;
++}

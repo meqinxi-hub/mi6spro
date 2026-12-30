@@ -4,12 +4,13 @@
 
 上游核心底座基于 [`zus12873/unixnu-huanmeng`](https://github.com/zus12873/unixnu-huanmeng)（幻梦整合分支，基于 `UniXNU` 主线）以及 [`KuriyamaMirai08/kShimC4sheng-3OS`](https://github.com/KuriyamaMirai08/kShimC4sheng-3OS) 双系统引导框架。
 
-> **当前主线版本：`v18.6-cool`（原生 16 KiB 页，2026-12-27 实机验证运行）**
-> - **修复 120W 小米私有快充（MiPPS）**：恢复 `sheng` 原生 `ShengBattmgr`/`ShengChargeAuth` 属性 ID 表，实测双电荷泵 `ok=1/1`、`svid=2717`、120W 握手满血恢复；
-> - **同步 2026-12-27 上游全量更新**：`Adreno740 #47`、`NativeMetal #137/#138`（`59b5b02`，统一 `air-v3 + pso-v1` 缓存 + A740 片上 GMEM 提速，339 条缓存）、`QcomIris #8`（HEVC 硬解汇报）、`Ath12kWifi #28` + `UniXNU-sheng #328/#329/#332`、`GopFramebuffer #31`、`QcomCamera #1`、`UniXNU #450/#452`；
-> - **深度温控与后台压制**：`ThermalLevel.h` 温控曲线收紧至 CPU `82/88/93°C` / GPU `78/84/90°C`，启动参数开启 `lite=1` + `thermal=1 thermal-level=1` + `sched-daemon-ecore=1`，保留 15.03 GB 内存、455 GiB 存储与原版 `kShimC4` 双系统启动器。
+> **当前主线版本：`v19`（原生 16 KiB 页，2026-12-30 实机验证运行）**
+> - **DPU 4 层硬件直扫合成**：同步 `UniXNU-sheng` 主线 `d08f67e`（`#355/#359/#370`）+ `GopFramebuffer` `9c23b50`（`MaxNumLayers=4` + `CursorPlane=3`），大幅降低 WindowServer 合成负载与发热；
+> - **原生 Touch ID 内核底座 + Apple 账户密码修复**：同步 `UniXNU #461`、`drivers/NativeTouchID`（`efd6177`）与 `AppleKeyStoreState` `25b0619`（`#13` BioUnlock + selector 42）；
+> - **驱动全量升级**：`NativeMetal` `86303fe`（`2ff51c4` + `#134/#157/#117/#152` 内存级 IR3 LRU 缓存，339 条缓存）、`Adreno740` `9bf9160`（`#47/#48`）、`Ath12kWifi` `b8a1ef0`（`#31`）；
+> - **深度温控与跨平板调频**：在 `v18.5` 120W 快充修复 + `v18.6-cool` 紧缩温控（CPU `82/88/93°C` / GPU `78/84/90°C`）+ `lite=1` 基础上，融入温和突发 CPU 调度（关 3.19GHz 暴力睿频 / 温和触摸提频 / L3 自适应 / A710 优先）与 LPM 615MHz GPU 档位；实测刷抖音 16 分钟仅 `35.9°C`、0 崩溃。
 >
-> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [v18.6-cool 验证记录](docs/v18.6-cool-verification.md) · [v18.4 验证记录](docs/v18.4-verification.md) · [CHANGELOG](CHANGELOG.md)
+> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [v19 验证记录](docs/v19-verification.md) · [v18.6-cool 验证记录](docs/v18.6-cool-verification.md) · [CHANGELOG](CHANGELOG.md)
 >
 > **仓库说明**：按维护约定，本仓库全量托管源码补丁、构建/打包脚本、配置和文档于 `main` 分支，**不提供 Releases、不上传 `.img` 二进制**，镜像请本地一键构建。
 

@@ -1,0 +1,20 @@
+{
+  "UniXNU": {
+    "upstream_base": "bd69c18",
+    "drivers/Adreno740": "9bf9160945029173f2c64a688f8caed8d74927c5",
+    "drivers/GopFramebuffer": "9c23b508716d5aef18e2cbc319fcb7c8c1e00444",
+    "drivers/NativeMetal": "86303fe18fde3d23e9e11ec7a075b2730dd016c7",
+    "drivers/AppleKeyStoreState": "25b0619fcd700be9e3d0289c7a6b7404a6f69df5",
+    "drivers/ArmDTPlatform": "8491e9868afb0571385a875a9c1a4cb3f0dadd18",
+    "kits/XnuPrelink": "0ac4483f0ae82dda136c6fb831e43ddeb7924c30"
+  },
+  "UniXNU-sheng": {
+    "upstream_base": "d08f67e",
+    "drivers/Ath12kWifi": "b8a1ef054bac9fb14ab43f5a7cc20b9fa0313e77",
+    "drivers/QcomIris": "9021f113b6f2216329d0503bb9d885ba447d1fa1",
+    "drivers/QcomCamera": "96de4b500c2a796a2d07231f6712dec44e955f99",
+    "drivers/QcomDwc3": "61dec8a73bf578217fca406339cb4948a5466fa8",
+    "drivers/ShengUfs": "a097c0905560ecbc1d91f71f7f1dbc09a44f4d8c",
+    "drivers/NativeTouchID": "efd6177d0dc3057c9be8e8e601cdad8f61c10648"
+  }
+}

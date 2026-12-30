@@ -1,11 +1,30 @@
-# 当前实机在用版本：`v18.4`（原生 16 KiB）组件清单与配置说明
+# 当前实机在用版本：`v19`（原生 16 KiB）组件清单与配置说明
 
-> 当前生产/日用主线为 **`v18.4`**（`2026-12-27` 构建并刷入 `boot_a` + `boot_b` 实机验证）。
-> 历史版本（v11 4K、v13、v14、v15 及探索中的 v16/v17）见文末与 `CHANGELOG.md`。
+> 当前生产/日用主线为 **`v19`**（`2026-12-30` 构建并刷入 `boot_a` + `boot_b` 实机验证，详见 `docs/v19-verification.md` 与 `patches/v19/README.md`）。
+> 历史版本（v11 4K、v13、v14、v15、v18.4、v18.5、v18.6-cool）见下文与 `CHANGELOG.md`。
 
 ---
 
-## 1. `v18.4` 源码提交与二进制哈希
+## 0. `v19` 核心组件精确版本（2026-12-30）
+
+| 组件 | 精确 Commit / 版本 | 核心更新 |
+| :--- | :--- | :--- |
+| `UniXNU` | `864b6aff`（基于上游 `bd69c18`） | `#450/#452/#461`（Touch ID 运行时、`PowerLog` 重启、跨容器 APFS）+ 16GB 扩容与 `#438/#441/#442/#444` |
+| `UniXNU-sheng` | `4219d31`（基于上游 `d08f67e`） | DPU 4 层直扫（`#355/#359/#370`）、Touch ID（`#353/#354`）、120W 原生快充修复、紧缩温控（CPU `82/88/93°C` / GPU `78/84/90°C`）、温和突发 CPU 调度与 LPM 615MHz GPU |
+| `NativeMetal` | `86303fe`（基于上游 `2ff51c4`） | `#137/#138/#140/#144/#145/#153/#155` + `#134/#157/#117/#152`（IR3 内存 LRU 缓存），16 KiB 签名 CDHash `0a6f4b8cbab2faadfb06543bd3fa88c5511d6a12`，339 条缓存 |
+| `Adreno740` | `9bf9160` | 完整同步主线（含 `#47/#48` 死抢占恢复与 UBW4/UBW0 生命周期修复） |
+| `GopFramebuffer` | `9c23b50` | 完整同步主线（含 `#31/#32/#33` + 4 层 DPU 直扫与 `CursorPlane=3`） |
+| `AppleKeyStoreState` | `25b0619` | 完整同步主线（含 `#13` BioUnlock 与 selector 42 Apple 账户密码校验修复） |
+| `Ath12kWifi` | `b8a1ef0` | 同步主线 `247804b`（`#28/#31` 崩溃恢复），保留 802.1X / AWDL / STA 省电 |
+| `QcomIris` | `9021f11` | `#4/#5` + `#8`（VideoToolbox HEVC Main / Main 10 硬解能力汇报） |
+| `QcomCamera` | `96de4b5` | `#1`（ISP 色彩管线与 BT.709 输出） |
+| `NativeTouchID` | `efd6177` | 官方 Mesa Touch ID 守护进程仓库 |
+| `ShengUfs` | `a097c09` | 双系统专用 `"macos"` GPT 分区 |
+| 最终 `boot_a` / `boot_b` | `129,687,552` B / `78,561,280` B | SHA256 `50a280285711d65b...` / `4da6f62cfc385b69...`（配置文件 `configs/unixnu-v19-16k.toml`） |
+
+---
+
+## 1. 历史基线 `v18.4` 源码提交与二进制哈希
 
 ### 本机源码树精确 HEAD
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-30 — `v19`（DPU 4 层直扫 + Touch ID/AKS #13 + NativeMetal `86303fe` + 跨平板温控调频）
+
+- **DPU 4 层硬件直扫合成**：完整同步 `UniXNU-sheng` 主线 `d08f67e`（`#355/#359/#370`）与 `GopFramebuffer` `9c23b50`（`#31/#32/#33` + 4 层直扫），`BootWatchdogPolicy.c` 的 `vmm-hide` 同步加入 `WindowServer`；实机验证 `IOMFBNumLayers = {MaxNumLayers=4}`、`CursorPlane = 3`。
+- **原生 Touch ID 内核底座 + `AppleKeyStoreState` `#13`**：同步 `UniXNU` 主线 `bd69c18`（`#461`）、`UniXNU-sheng`（`#353/#354`、`drivers/NativeTouchID` `efd6177`）与 `AppleKeyStoreState` `25b0619`（含 `BioUnlock` 与 **selector 42** Apple 账户密码校验修复）。
+- **核心驱动全量升级**：
+  - `NativeMetal` 重编为 `86303fe`（基于官方主线 `2ff51c4` 含 `#137/#138/#140/#144/#145/#153/#155`，叠加 `#134`、`#157` 常量修复、`#117` EPERM 缓存与 `#152` 沙盒内存级 IR3 LRU 缓存；16 KiB 签名，339 条缓存，CDHash `0a6f4b8cbab2faadfb06543bd3fa88c5511d6a12`）。
+  - `Adreno740` 升至 `9bf9160`（合入 `#47/#48` 死抢占恢复与 UBW4/UBW0 生命周期修复）。
+  - `Ath12kWifi` 升至 `b8a1ef0`（合入 `#31` 固件崩溃 workqueue 恢复，保留 802.1X / AWDL / STA 省电）。
+- **跨平板温控与调频优化**：
+  - 借鉴 OPPO Pad Mini 温和突发调频思路，在 `CpuFreqSnapshot.h` 中将默认 `AUTO` 档改为关闭 3.19 GHz 睿频、触摸温和提频（`GENTLE`）、L3 自适应降频并开启 `sched_low_power = 1`。
+  - 借鉴一加平板 2 Pro LPM 策略，在 `GpuDcvsPolicy.h` 中将 LPM 模式 GPU 上限由 `475 MHz (L5)` 放宽至 `615 MHz (L7)`，保持低频省电的同时显著改善动画丝滑度。
+- **实机验证**：连续 16 分钟刷抖音 **0 崩溃**、电池温度 **`35.9°C`**、`Thermal Warning Level = 0`、Wi-Fi 15.9 万帧 `err=0 / dropped=0`、电量仅降 1%。
+- **补丁与文档**：新增 `patches/v19/`、`configs/unixnu-v19-16k.toml`、`docs/v19-verification.md`，同步更新 `README.md`、`docs/COMPONENT_VERSIONS.md`、`docs/UPSTREAM_TRACKING.md`。
+
 ## 2026-12-27 — `v18.6-cool`（120W 快充修复 + 上游全量同步 + 紧缩温控与 `lite=1`）
 
 - **120W 小米私有快充修复（`v18.5`）**：定位并修复上游 `4596929` 属性 ID 左移导致的快充失效问题，恢复 `ShengBattmgr` / `ShengChargeAuth` 原生 `sheng` 属性表（保留 USB-C/DP 检测优化与 `limit_due = 0` 保护）；实机 `kern.unixnu_charger_diag` 验证 `svid=2717`、`apdo=120`、`adapter=1`、双电荷泵 `ok=1/1`、输入 ~85.6W / 电池端 ~73.1W 满血恢复。

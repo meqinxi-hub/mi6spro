@@ -1,0 +1,338 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index dd5eaad..dd12ac9 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -295,7 +295,15 @@ bool fsync_fd(int fd) {
+ #if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
+     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+ #endif
+-    return ::fsync(fd) == 0;
++    if (::fsync(fd) == 0) return true;
++#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
++    // The WebKit GPU sandbox can allow writes and rename but deny sync.
++    // Only this disposable cache tolerates that denial. A partial entry
++    // after a crash will fail the length or digest check on load.
++    return errno == EPERM;
++#else
++    return false;
++#endif
+ }
+ 
+ bool is_metal_sandbox_cache_dir(const char *cache_dir) {
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 8f29c63..cc79ec0 100644
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -417,6 +417,8 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
+         apply_gfx_const_partition(ctx->ir3_safe);
+         apply_gfx_const_partition(ctx->ir3_gfx);
+         apply_gfx_const_partition(ctx->ir3_gfx_safe);
++        apply_gfx_const_partition(ctx->ir3_nosalu);
++        apply_gfx_const_partition(ctx->ir3_nosalu_safe);
+     }
+     glsl_type_singleton_init_or_ref();
+ #endif
+@@ -2659,6 +2661,49 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+                                  : (entry->reqd_workgroup_size[2] ? entry->reqd_workgroup_size[2] : 1u);
+             use_cs_nosalu = (ls0 * ls1 * ls2 == 1u);
+         }
++        if (!use_cs_nosalu) {
++            // Adreno 740/750 SALU (r48..r55) cannot execute cat3 mad.f32 / mad.f16;
++            // compute kernels with FMA-heavy loops (>= 8 fma/mad/fmuladd calls or
++            // >= 16 FAdd/FMul BinOps) thrash SALU with mul+add+(ss)+mov swaps instead
++            // of issuing native vector mad.f32/mad.f16.
++            const nm::air::AirFunction *efn = nullptr;
++            for (const auto &fn : mod.functions) {
++                if (!fn.is_declaration &&
++                    (fn.value_id == entry->func_val_id || fn.name == entry->func_name)) {
++                    efn = &fn;
++                    break;
++                }
++            }
++            if (efn) {
++                uint32_t fma_ops = 0u;
++                for (const auto &bb : efn->blocks) {
++                    for (const auto &ins : bb.insts) {
++                        if (ins.kind == nm::air::InstKind::Call && ins.callee_val_id != 0u) {
++                            const nm::air::AirFunction *cal = mod.lookup_function(ins.callee_val_id);
++                            if (cal && (cal->name.find("fma") != std::string::npos ||
++                                        cal->name.find("mad") != std::string::npos ||
++                                        cal->name.find("fmuladd") != std::string::npos)) {
++                                if (++fma_ops >= 8u) {
++                                    use_cs_nosalu = true;
++                                    break;
++                                }
++                            }
++                        } else if (ins.kind == nm::air::InstKind::BinOp &&
++                                   (ins.opcode == 0u /* Add/FAdd */ || ins.opcode == 2u /* Mul/FMul */)) {
++                            if (++fma_ops >= 16u) {
++                                use_cs_nosalu = true;
++                                break;
++                            }
++                        }
++                    }
++                    if (use_cs_nosalu) break;
++                }
++            }
++        }
++        if (const char *nosalu_env = std::getenv("NM_AIR_CS_NOSALU")) {
++            if (nosalu_env[0] == '1') use_cs_nosalu = true;
++            else if (nosalu_env[0] == '0') use_cs_nosalu = false;
++        }
+     }
+     void *ir3_handle = use_gfx_preamble
+         ? compiler->ir3_gfx
+diff --git a/cpp/air-to-nir/tests/test_air_to_ir3.cpp b/cpp/air-to-nir/tests/test_air_to_ir3.cpp
+index 16f6fd5..6e53804 100644
+--- a/cpp/air-to-nir/tests/test_air_to_ir3.cpp
++++ b/cpp/air-to-nir/tests/test_air_to_ir3.cpp
+@@ -856,26 +856,38 @@ int main(int argc, char **argv) {
+                                          fsh.reflection.fs_sysval_regs_count, bad_slot ? 1 : 0,
+                                          fsh.error_detail_utf8 ? fsh.error_detail_utf8 : "");
+                             ++failures;
+-                        } else if (fi == 0 && mode == 0 && vst == NM_AIR_OK) {
++                        } else if (vst == NM_AIR_OK) {
+                             NmAirVsFsLinkage qlk{};
+                             const NmAirStatus qst_lk = nm_air_link_vs_fs(&vsh.reflection, &fsh.reflection, &qlk);
+-                            // v7 predicates off unused varyings/dest_0..2/color1..2 -> total_in=22,
+-                            // VARYING_SLOT_PNTC at inloc=20 -> vpc_ps_repl_mode[1]==0x00000900,
+-                            // fb_fetch_mask==0, fs_mrt_written_mask==0x1!
+-                            if (qst_lk != NM_AIR_OK || qlk.vpc_ps_repl_mode[1] != 0x00000900u ||
+-                                fsh.reflection.fb_fetch_mask != 0u || fsh.reflection.fs_mrt_written_mask != 0x1u) {
++                            const bool link_required = (fi < 2);
++                            if (fsh.reflection.constlen_vec4s > 384u ||
++                                (link_required ? (qst_lk != NM_AIR_OK) : (qst_lk == NM_AIR_ERR_IR3_COMPILE_FAILED))) {
+                                 std::fprintf(stderr,
+-                                             "[FAIL] B1-P0.1+v7 link(fixed_vert_lph_gen -> fixed_frag_lph_cph): "
+-                                             "st=%d repl[1]=0x%08x fb_mask=0x%x mrt_mask=0x%x\n",
+-                                             qst_lk, qlk.vpc_ps_repl_mode[1],
+-                                             fsh.reflection.fb_fetch_mask, fsh.reflection.fs_mrt_written_mask);
++                                             "[FAIL] B1-P0.1+const384 link(fixed_vert_lph_gen[cl=%u] -> %s[cl=%u] mode=%d): st=%d\n",
++                                             vsh.reflection.constlen_vec4s, fname, fsh.reflection.constlen_vec4s, mode, qst_lk);
+                                 ++failures;
++                            } else if (fi == 0 && mode == 0) {
++                                // v7 predicates off unused varyings/dest_0..2/color1..2 -> total_in=22,
++                                // VARYING_SLOT_PNTC at inloc=20 -> vpc_ps_repl_mode[1]==0x00000900,
++                                // fb_fetch_mask==0, fs_mrt_written_mask==0x1!
++                                if (qlk.vpc_ps_repl_mode[1] != 0x00000900u ||
++                                    fsh.reflection.fb_fetch_mask != 0u || fsh.reflection.fs_mrt_written_mask != 0x1u) {
++                                    std::fprintf(stderr,
++                                                 "[FAIL] B1-P0.1+v7 link(fixed_vert_lph_gen -> fixed_frag_lph_cph): "
++                                                 "st=%d repl[1]=0x%08x fb_mask=0x%x mrt_mask=0x%x\n",
++                                                 qst_lk, qlk.vpc_ps_repl_mode[1],
++                                                 fsh.reflection.fb_fetch_mask, fsh.reflection.fs_mrt_written_mask);
++                                    ++failures;
++                                } else {
++                                    std::printf("[PASS] B1-P0.1+v7 QuartzCore %s(fc_generic=1): ij0=0x%x sysval_regs=%u total_in=%u "
++                                                "cl=%u repl[1]=0x%08x mrt=0x%x fb=0x%x psiz_outs=%u\n",
++                                                fname, fsh.reflection.fs_ij_regid[0], fsh.reflection.fs_sysval_regs_count,
++                                                fsh.reflection.total_in, fsh.reflection.constlen_vec4s, qlk.vpc_ps_repl_mode[1],
++                                                fsh.reflection.fs_mrt_written_mask, fsh.reflection.fb_fetch_mask, psiz_outs);
++                                }
+                             } else {
+-                                std::printf("[PASS] B1-P0.1+v7 QuartzCore %s(fc_generic=1): ij0=0x%x sysval_regs=%u total_in=%u "
+-                                            "repl[1]=0x%08x mrt=0x%x fb=0x%x psiz_outs=%u\n",
+-                                            fname, fsh.reflection.fs_ij_regid[0], fsh.reflection.fs_sysval_regs_count,
+-                                            fsh.reflection.total_in, qlk.vpc_ps_repl_mode[1],
+-                                            fsh.reflection.fs_mrt_written_mask, fsh.reflection.fb_fetch_mask, psiz_outs);
++                                std::printf("[PASS] B1-P0.1+const384 fixed_vert_lph_gen[cl=%u] -> %s[cl=%u] mode=%d st=%d\n",
++                                            vsh.reflection.constlen_vec4s, fname, fsh.reflection.constlen_vec4s, mode, qst_lk);
+                             }
+                         }
+                         nm_air_shader_free(&fsh);
+diff --git a/cpp/air-to-nir/tests/test_cache_sync_macos.cpp b/cpp/air-to-nir/tests/test_cache_sync_macos.cpp
+new file mode 100644
+index 0000000..c928f48
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_cache_sync_macos.cpp
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Standalone macOS regression. From cpp/air-to-nir run
++// clang++ -std=c++20 -Iinclude -Wl,-dead_strip tests/test_cache_sync_macos.cpp src/mtlb_parser.cpp -o /tmp/cache-sync
++#include <cassert>
++#include <cerrno>
++#include <cstdlib>
++#include <filesystem>
++#include <fcntl.h>
++#include <unistd.h>
++
++static int syncError;
++static int testFsync(int) { errno = syncError; return syncError ? -1 : 0; }
++static int testFcntl(int, int, ...) { errno = EPERM; return -1; }
++
++// Keep the store, digest, close and atomic rename real. Only inject sync failures.
++#define fsync testFsync
++#define fcntl testFcntl
++#include "../src/air_cache.cpp"
++#undef fcntl
++#undef fsync
++const char *nm_air_compiler_revision() { return "cache-sync-test"; }
++
++int main() {
++    namespace fs = std::filesystem;
++    char tmp[] = "/tmp/nm-sync-XXXXXX";
++    assert(mkdtemp(tmp));
++    NmAirCacheKey key{};
++    memset(key.hex, '0', 64);
++    NmAirCompiledShader shader{};
++    uint8_t code[16]{};
++    shader.ir3_bytes = code;
++    shader.ir3_byte_count = shader.reflection.binary_bytes = sizeof(code);
++    shader.reflection.chip_id = NM_AIR_CHIP_ADRENO_740;
++    const auto file = cache_entry_path(tmp, key);
++    for (int error : {EIO, ENOSPC, EACCES, EPERM, 0}) {
++        syncError = error;
++        const auto status = nm_air_cache_store(tmp, &key, &shader);
++        const bool publish = error == 0 || error == EPERM;
++        assert(status == (publish ? NM_AIR_CACHE_STORED : NM_AIR_CACHE_ERR_IO));
++        assert(fs::exists(file) == publish);
++        if (publish) fs::remove(file);
++        assert(fs::is_empty(fs::path(file).parent_path()));
++    }
++    fs::remove_all(tmp);
++}
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 539a785..537d2aa 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -17,6 +17,7 @@
+ #endif
+ #import <QuartzCore/CAMetalLayer.h>
+ #include <CommonCrypto/CommonDigest.h>
++#include <list>
+ #include <dlfcn.h>
+ #include <mach/mach.h>
+ #if __has_include(<IOKit/IOKitLib.h>)
+@@ -768,6 +769,81 @@ static BOOL nm_v2_probe_writable_dir(NSFileManager *fm, NSString *dir, const cha
+ }
+ 
+ #if NM_V2_HAS_AIR_CACHE
++// Bounded process-local in-memory LRU cache for compiled AIR -> IR3 shaders.
++// Eliminates repeated Mesa ir3 recompilations of identical shaders (e.g. ANGLE fullscreen
++// vertex shaders and WebGL2/WebGPU reloads) inside strict iOS Seatbelt sandboxes like
++// com.apple.WebKit.GPU where disk caches are unavailable, with zero extra power/heat.
++struct NMV2AirMemCache {
++    static constexpr size_t kMaxEntries = 512u;
++    static constexpr size_t kMaxTotalBytes = 16u * 1024u * 1024u;
++    using Key = std::array<uint8_t, 32>;
++    struct KeyHash {
++        size_t operator()(const Key &k) const noexcept {
++            size_t h = 0;
++            memcpy(&h, k.data(), sizeof(h));
++            return h;
++        }
++    };
++    struct Entry {
++        Key key;
++        NmAirCompiledShader shader{};
++        size_t bytes = 0;
++    };
++    std::mutex mu;
++    std::list<Entry> lru;
++    std::unordered_map<Key, std::list<Entry>::iterator, KeyHash> map;
++    size_t totalBytes = 0;
++
++    bool lookup(const NmAirCacheKey &ck, NmAirCompiledShader *outShader) {
++        if (!outShader) return false;
++        Key k{};
++        memcpy(k.data(), ck.bytes, sizeof(k));
++        std::lock_guard<std::mutex> g(mu);
++        auto it = map.find(k);
++        if (it == map.end()) return false;
++        lru.splice(lru.begin(), lru, it->second);
++        return nm_air_shader_clone(&it->second->shader, outShader) == NM_AIR_OK;
++    }
++
++    void store(const NmAirCacheKey &ck, const NmAirCompiledShader *src) {
++        if (!src || !src->ir3_bytes || src->ir3_byte_count == 0u ||
++            src->ir3_byte_count > (2u * 1024u * 1024u)) {
++            return;
++        }
++        NmAirCompiledShader copy{};
++        if (nm_air_shader_clone(src, &copy) != NM_AIR_OK) return;
++        const size_t approxBytes = copy.ir3_byte_count + 1024u;
++        Key k{};
++        memcpy(k.data(), ck.bytes, sizeof(k));
++        std::lock_guard<std::mutex> g(mu);
++        auto it = map.find(k);
++        if (it != map.end()) {
++            totalBytes -= it->second->bytes;
++            nm_air_shader_free(&it->second->shader);
++            it->second->shader = copy;
++            it->second->bytes = approxBytes;
++            totalBytes += approxBytes;
++            lru.splice(lru.begin(), lru, it->second);
++        } else {
++            lru.push_front(Entry{k, copy, approxBytes});
++            map.emplace(k, lru.begin());
++            totalBytes += approxBytes;
++        }
++        while (lru.size() > kMaxEntries || (totalBytes > kMaxTotalBytes && lru.size() > 1u)) {
++            auto back = std::prev(lru.end());
++            totalBytes -= back->bytes;
++            nm_air_shader_free(&back->shader);
++            map.erase(back->key);
++            lru.pop_back();
++        }
++    }
++};
++
++static NMV2AirMemCache &nm_v2_air_mem_cache(void) {
++    static NMV2AirMemCache *sCache = new NMV2AirMemCache();
++    return *sCache;
++}
++
+ static const char *nm_v2_air_cache_dir_ex(BOOL *outMetalSandboxNaming) {
+     static char sCacheDir[1024] = {0};
+     static BOOL sCacheEnabled = NO;
+@@ -22924,13 +23000,20 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+         NmAirCacheKey cacheKey{};
+         bool haveKey = false;
+         bool cacheHit = false;
++        bool memCacheHit = false;
+         const uint32_t cacheChipId = st->_devInfo.chip_id ? st->_devInfo.chip_id : NM_AIR_CHIP_ADRENO_740;
+-        if (!captureDebug && (cacheDir || sysCacheDir || seedPack || seedDir)) {
++        if (!captureDebug) {
+             if (nm_air_cache_compute_key(cacheChipId, &req, &cacheKey) == NM_AIR_OK) {
+                 haveKey = true;
+             }
+         }
+-        if (haveKey && cacheDir) {
++        if (haveKey && nm_v2_air_mem_cache().lookup(cacheKey, &compiled)) {
++            ast = NM_AIR_OK;
++            cacheHit = true;
++            memCacheHit = true;
++            sAirCacheWritableHits.fetch_add(1u, std::memory_order_relaxed);
++        }
++        if (!cacheHit && haveKey && cacheDir) {
+             if (nm_air_cache_load_ex(cacheDir, cacheChipId, &cacheKey,
+                                      cacheMetalNaming ? 1 : 0, &compiled) == NM_AIR_CACHE_HIT) {
+                 ast = NM_AIR_OK;
+@@ -22971,6 +23054,9 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                 }
+             }
+         }
++        if (cacheHit && !memCacheHit && haveKey && ast == NM_AIR_OK) {
++            nm_v2_air_mem_cache().store(cacheKey, &compiled);
++        }
+         if (!cacheHit) {
+             sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed);
+         }
+@@ -23032,10 +23118,13 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                     } else {
+                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+                     }
+-                    if (ast == NM_AIR_OK && haveKey && cacheDir) {
+-                        // Persist cold-compiled shaders into writable cacheDir using the exact
+-                        // layout probed by nm_v2_pick_writable_cache_dir() (never touch read-only seedDir).
+-                        (void)nm_air_cache_store_ex(cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);
++                    if (ast == NM_AIR_OK && haveKey) {
++                        nm_v2_air_mem_cache().store(cacheKey, &compiled);
++                        if (cacheDir) {
++                            // Persist cold-compiled shaders into writable cacheDir using the exact
++                            // layout probed by nm_v2_pick_writable_cache_dir() (never touch read-only seedDir).
++                            (void)nm_air_cache_store_ex(cacheDir, &cacheKey, cacheMetalNaming ? 1 : 0, &compiled);
++                        }
+                     }
+                     if (inFlight) {
+                         bool hasWaiters = false;
