@@ -18,19 +18,19 @@
 
 ## 实机达成效果
 
-| 项目 | 实机状态（`v18.4`，原生 16 KiB） |
+| 项目 | 实机状态（`v20`，原生 16 KiB · HyperOS 4 `OS4.0.4.0`） |
 | :--- | :--- |
 | **页面与内存** | 原生 **16 KiB CPU 页**（`hw.pagesize=16384`），完整识别 **`15.03 GiB`**（`hw.memsize = 16,139,501,568`） |
-| **双系统菜单** | 原版 `kShimC4` 图形启动器：`boot_a` 双系统（Android / macOS）+ `boot_b` 独立直启 macOS（含 392 字节 `KPMF` 尾表） |
-| **磁盘空间** | **`455 GiB`** APFS Data 卷（适配 1TB 机型拆分 512GB 给 `macos` 分区） |
-| **内核底座** | 完整合并 `UniXNU` `upstream/main`（39 个提交，含 #435 8 个 arm64e 内核修复）+ `#438`、`#441`、`#442`（E 核 daemon 调度）、`#444` |
-| **平台驱动** | `UniXNU-sheng` 合并 `upstream/main` 80 个提交 + `#260/#261/#262/#294/#323/#325/#326`（含 PCIe0 休眠供电 `#325`、麦克风 2ms 默认 `#273`、#291 MMIO 排空、802.1X、旋转/虚拟键盘代码） |
-| **图形加速** | `Adreno740`（`#41`–`#46` + `#35`）+ `GopFramebuffer`（`#21`–`#30`）+ 重编 **NativeMetal `635fdae`**（`#129` YCbCr GPU CSC、`#122/#134/#136`、16 KiB 签名 CDHash `18c4cff16f8675e1837b52935b526391556975d9`、332 条 `.nmir3` 缓存），`Metal 3` 正常工作 |
-| **无线与视频** | Ath12kWifi `#24`（802.1X）/`#25`/`#26`/`#27` + **`awdl=1`**（AirDrop 接口开启）；QcomIris `#4`（AV1）与 `#5`（HEVC 编码） |
-| **App 列表修复** | ADT `/chosen/text-fixups` **6/6** 全部生效（含 `AppPredictionClient`），保留 `darwinboot-memory-size = 0x340000000` 16GB 窗口 |
-| **热压力管理** | **开启 `thermal=1 thermal-level=1`**：内核 `ThermalLevel.cpp` 模拟 `AppleSMCSensorDispatcher`（`mTPL`）向 macOS `thermalmonitord` 提供热压力，`pmset -g therm` 与 `NSProcessInfo.thermalState` 实时可见；低电量模式（`pmset lowpowermode 1`）实测降温 8–18°C |
-| **稳定默认参数** | 关闭已证冲突的默认运行项：`dpu-ubwc=2`、`als=2`、`disp-standby=3`、`aks-keybag=1` / `aks-refkey=1`、`ufs_ah8=1`、`wifi_aspm=1`（相关代码仍编在内核里，可用参数手动 A/B） |
-| **音频 / Wi-Fi / 蓝牙** | 外放正常（`audio=4`），Wi-Fi `WCN7850` 与蓝牙键盘正常，`kern.unixnu_wifi_aspm=0` 保持稳定 |
+| **双系统菜单** | **黄金树极简中文 `kShimC4` 启动器**（`dualboot/kshimc/`）：仅保留 **macOS / Android / 重启 / 关机** 4 项，固定默认 10 秒进 macOS；活跃槽 `boot_b` 双系统（HyperOS 4 `OS4.0.4.0` + macOS `v20`）+ 备槽 `boot_a` 独立静音直启 macOS 兜底 |
+| **无缝静音启动** | 通过 `scripts/patch_uefi_silent.py` 完成 5 处 UEFI 静音补丁，**全程零左侧白条刷屏、零 `SetupKeypad` 报错、零 `[Si]` 黑屏、零 `UniXNU 0.1.0` 二级菜单、零 `DARWINBOOT` 文本框**，黄金树界面直接衔接苹果读条 |
+| **纯净桌面启动** | 通过 `scripts/enable_clean_boot.sh` 停用 `org.unixnu.sheng-session-restorer` 并锁定空 `loginwindow` 重启列表，每次重启干净进桌面不弹旧软件 |
+| **磁盘空间** | **`455 GiB`** APFS Data 卷（适配 1TB 机型拆分 512GB 给 `macos` 分区，`ShengUfs #29/#30` 加固） |
+| **内核与认证** | `UniXNU` `bc21736e`（`#435/#438/#441/#442/#444/#450/#452/#461` 原生 Touch ID 底座）+ `AppleKeyStoreState` `609b1eb`（`#13` BioUnlock / selector 42 Apple 密码修复 + `#14`）+ `NativeTouchID` `2ccaa14` |
+| **快充与温控** | `UniXNU-sheng` `7c9d94de`（`#385` 自动识别 `OS1.0.1.0` / `OS4.0.4.0` / `OS4.0.24` 120W 三固件快充 + 紧缩温控 CPU `82/88/93°C` / GPU `78/84/90°C` + 温和突发 CPU 调度 + LPM 615MHz GPU + `lite=1` + `thermal=1 thermal-level=1`） |
+| **图形与显示** | **DPU 4 层硬件直扫合成**（`GopFramebuffer` `9c23b50`，`MaxNumLayers=4` / `CursorPlane=3`）+ `Adreno740` `9bf9160`（`#47/#48`）+ **NativeMetal `86303fe`**（`2ff51c4` + `#134/#157/#117/#152` 内存级 IR3 LRU 缓存，16 KiB 签名 CDHash `0a6f4b8cbab2faadfb06543bd3fa88c5511d6a12`，339 条缓存），`Metal 3` 正常 |
+| **无线与视频** | `Ath12kWifi` `b8a1ef0`（`#24`–`#31` 802.1X / AWDL / 崩溃恢复）+ `awdl=1`；`QcomIris` `766752f`（`#4/#5/#8/#13` 固件超时重试与 HEVC Main10 硬解） |
+| **待机防冻死** | `configs/unixnu-v20-16k.toml` 显式关闭 `platform-sleep=0 disp-standby=0`（覆盖内核内建默认值），彻底消除待机死机；关闭已证冲突项 `dpu-ubwc=2`、`als=2`、`ufs_ah8=1`、`wifi_aspm=1` |
+| **App 列表与外设** | ADT `/chosen/text-fixups` **6/6** 全部生效（含 `AppPredictionClient`）；外放（`audio=4`）、Wi-Fi `WCN7850`、触控与蓝牙键盘均正常 |
 
 ---
 
@@ -135,42 +135,47 @@
 
 ```text
 mi6spro/
-├── README.md                                  # 本说明文档（当前主线 v18.4）
-├── CHANGELOG.md                               # 版本变更记录
+├── README.md                                  # 本说明文档（当前主线 v20）
+├── CHANGELOG.md                               # 版本变更记录（v18.4 → v18.6-cool → v19 → v20）
 ├── configs/
-│   ├── unixnu-v18.4-16k.toml                  # 当前实机 v18.4 启动配置（含 thermal-level=1、awdl=1）
-│   ├── unixnu-v14-16k.toml                    # v14 历史配置
+│   ├── unixnu-v20-16k.toml                    # 当前实机 v20 启动配置（platform-sleep=0, disp-standby=0, timeout=0, lite=1）
+│   ├── unixnu-v19-16k.toml                    # v19 历史配置
+│   ├── unixnu-v18.6-cool-16k.toml             # v18.6-cool 历史配置
+│   ├── unixnu-v18.4-16k.toml                  # v18.4 历史配置
 │   ├── com.mi6spro.maxvnodes.plist            # 开机把 kern.maxvnodes 提到 98304
 │   └── com.mi6spro.tune.plist                 # 开机省电参数（ufs_ah8=0, wifi_aspm=0 等）
+├── dualboot/
+│   └── kshimc/                                # 黄金树极简中文 kShimC4 双系统 UI 源码与壁纸
+│       ├── menu_atlas.h                       # 4 项极简界面（macOS / Android / 重启 / 关机）
+│       ├── sheng_answers_defconfig            # 中文 + 固定默认 10 秒启动 macOS
+│       ├── atlas_wallpaper.jpg                # 2400x1600 基线 4:2:0 黄金树壁纸（304 KB）
+│       ├── build_runtime.py                   # 支持 KSHIM_TOOLCHAIN_PREFIX 的构建脚本
+│       └── README.md                          # clang + ld.lld 裸机编译与 .relas 审计指南
 ├── docs/
-│   ├── COMPONENT_VERSIONS.md                  # 当前 v18.4 精确源码 commit、子模块 pin 与二进制 SHA256
-│   ├── BUILD_GUIDE.md                         # 从零编译与一键打包指南（v18.4 原生 16K）
-│   ├── FLASH_AND_RECOVERY.md                  # 刷机测试、prev_log 诊断日志提取与回退指南
+│   ├── COMPONENT_VERSIONS.md                  # 当前 v20 精确源码 commit、子模块 pin 与镜像哈希
+│   ├── BUILD_GUIDE.md                         # 从零编译与一键打包指南
+│   ├── FLASH_AND_RECOVERY.md                  # HyperOS 4 (boot_b) 刷机、slot-successful:b 与回退指南
 │   ├── UPSTREAM_TRACKING.md                   # 上游基线、Open PR 合入状态与避坑清单
-│   ├── v18.4-verification.md                  # v18.4 实机验证与电源/温控对比记录
-│   ├── v14-16k-verification.md                # v14 历史验证记录
-│   └── v13-16k-verification.md                # v13-r4 历史验证记录
+│   ├── v20-verification.md                    # v20 实机验证记录（HyperOS 4 + 黄金树静音双系统 + 纯净桌面）
+│   ├── v19-verification.md                    # v19 历史验证记录
+│   ├── v18.6-cool-verification.md             # v18.6-cool 历史验证记录
+│   └── v18.4-verification.md                  # v18.4 历史验证记录
 ├── patches/
-│   ├── v18.4/                                 # 当前 v18.4 全套源码差分补丁 + submodule-pins.json（已过干净 apply 测试）
-│   │   ├── UniXNU-upstream-to-v18.4.patch
-│   │   ├── UniXNU-sheng-upstream-to-v18.4.patch
-│   │   ├── NativeMetal-349bfcf-to-v18.4.patch
-│   │   ├── Adreno740-main-to-v18.4.patch
-│   │   ├── GopFramebuffer-main-to-v18.4.patch
-│   │   ├── Ath12kWifi-main-to-v18.4.patch
-│   │   ├── submodule-pins.json
-│   │   └── README.md
-│   ├── v14/                                   # v14 历史补丁
-│   └── ...                                    # 早期 ShengUfs / UniXNU / kShimC4 等通用历史补丁
+│   ├── v20/                                   # 当前 v20 差分补丁（#385 OS4.0.4.0 快充、ShengUfs #29/#30、QcomIris #13、TouchID、AKS #14）
+│   ├── v19/                                   # v19 历史补丁
+│   ├── v18.6-cool/                            # v18.6-cool 历史补丁
+│   ├── v18.4/                                 # v18.4 历史补丁
+│   └── ...                                    # 早期通用历史补丁
 └── scripts/
-    ├── apply_v18_4_sources.py                 # 一键检查/应用 v18.4 源码补丁并 checkout 子模块 commit
-    ├── build_v18_4_images.py                  # 端到端打包（强制 VROOTKEY/UUID/HMAC/6 条 fixup/双镜像，防漏步）
+    ├── patch_uefi_silent.py                   # 5 处 UEFI 静音补丁（去刷屏/去 [Si]/去二级菜单/去小代码框 + VolInfo 校验）
+    ├── enable_clean_boot.sh                   # macOS 纯净桌面启动脚本（停用 session-restorer + 锁定 loginwindow）
+    ├── build_v18_4_images.py                  # 端到端打包（强制 VROOTKEY/UUID/HMAC/6 条 fixup/双镜像）
     ├── patch_kernel_vroot_uuid.py             # 修补完整 395B VROOTKEY 与 APFS Data UUID
-    ├── patch_chosen_text_fixups.py            # 无损更新 /chosen/text-fixups（默认 6 条 v18.4 配置）
-    ├── patch_adt.py                           # 注入 insecure_hpr=1、芯片名，支持 text-fixups
+    ├── patch_chosen_text_fixups.py            # 无损更新 /chosen/text-fixups（6 条配置）
+    ├── patch_adt.py                           # 注入 insecure_hpr=1、芯片名与 text-fixups
     ├── patch_trustcache.py                    # 向 trustcache 写入新驱动 CDHash
-    ├── pack_boot_images.py                    # 打包 boot_b 与含 392B KPMF 尾表的双系统 boot_a
-    ├── verify_boot_images.py                  # 校验 KShimC4 / KPMF / UNXNFAT1 / 头字段一致性
+    ├── pack_boot_images.py                    # 打包双镜像
+    ├── verify_boot_images.py                  # 校验镜像结构一致性
     ├── repack_gpuaddon_audio.py               # 替换 NGPUADD2 中的 Metal/Audio 驱动
     ├── merge_gpuaddon_extras.py               # 裁剪 gpuaddon 旧条目 + 合并 trustcache
     └── patch_uefi_16gb.py                     # 修复 kShimC 下 16GB 内存检测
@@ -178,7 +183,7 @@ mi6spro/
 
 ---
 
-## 已知硬件限制（当前 `v18.4` 实机状态）
+## 已知硬件限制（当前 `v20` 实机状态）
 
 - **麦克风录音自检未通过**：外放正常；内核虽已合入麦克风默认 2ms 周期（`#273`），但本机 ADSP capture 自检仍报 `status=2`（`capture: st=-12`），麦克风输入暂不可用。
 - **前后摄像头**：上游摄像头源码（`QcomCamera` / Virtual UVC）和 `__NATIVE_RODATA` 修复已在 `v18.4` 编进内核，但默认参数未开启 `cam=1`（未经实机成像调优，暂不建议开启）。
