@@ -4,13 +4,13 @@
 
 上游核心底座基于 [`zus12873/unixnu-huanmeng`](https://github.com/zus12873/unixnu-huanmeng)（幻梦整合分支，基于 `UniXNU` 主线）以及 [`KuriyamaMirai08/kShimC4sheng-3OS`](https://github.com/KuriyamaMirai08/kShimC4sheng-3OS) 双系统引导框架。
 
-> **当前主线版本：`v19`（原生 16 KiB 页，2026-12-30 实机验证运行）**
-> - **DPU 4 层硬件直扫合成**：同步 `UniXNU-sheng` 主线 `d08f67e`（`#355/#359/#370`）+ `GopFramebuffer` `9c23b50`（`MaxNumLayers=4` + `CursorPlane=3`），大幅降低 WindowServer 合成负载与发热；
-> - **原生 Touch ID 内核底座 + Apple 账户密码修复**：同步 `UniXNU #461`、`drivers/NativeTouchID`（`efd6177`）与 `AppleKeyStoreState` `25b0619`（`#13` BioUnlock + selector 42）；
-> - **驱动全量升级**：`NativeMetal` `86303fe`（`2ff51c4` + `#134/#157/#117/#152` 内存级 IR3 LRU 缓存，339 条缓存）、`Adreno740` `9bf9160`（`#47/#48`）、`Ath12kWifi` `b8a1ef0`（`#31`）；
-> - **深度温控与跨平板调频**：在 `v18.5` 120W 快充修复 + `v18.6-cool` 紧缩温控（CPU `82/88/93°C` / GPU `78/84/90°C`）+ `lite=1` 基础上，融入温和突发 CPU 调度（关 3.19GHz 暴力睿频 / 温和触摸提频 / L3 自适应 / A710 优先）与 LPM 615MHz GPU 档位；实测刷抖音 16 分钟仅 `35.9°C`、0 崩溃。
+> **当前主线版本：`v20`（原生 16 KiB 页 · HyperOS 4 `OS4.0.4.0` 双系统 · 黄金树极简静音启动，2027-01-01 实机验证运行）**
+> - **HyperOS 4 (`OS4.0.4.0.XNXCNXM`) 完整适配 + 多固件 120W 快充自适应**：合入 `UniXNU-sheng #385`（`96bfd4a` + `7c9d94d`），自动识别 `OS1.0.1.0` / `OS4.0.4.0` / `OS4.0.24` 三套 `battmgr` 固件属性表；精准提取官方 `OS4.0.4.0` 内核（`5.15.197-android13-8-00017-g6a42d5ffa908-ab15936251`）封装进活跃槽 `boot_b`。
+> - **待机死机根治 + 上游稳定性补丁**：`configs/unixnu-v20-16k.toml` 显式关闭 `platform-sleep=0 disp-standby=0`（覆盖 `BootWatchdogPolicy.c` 内建默认值），同步合入 `ShengUfs #29/#30`（`43b6abb`）、`QcomIris #13`（`766752f`）、`NativeTouchID`（`2ccaa14`）与 `AppleKeyStoreState #14`（`609b1eb`）。
+> - **黄金树极简中文双系统菜单**：基于 `kShimC4sheng-3OS` 重构 [dualboot/kshimc/](dualboot/kshimc/)，仅保留 **macOS / Android / 重启 / 关机** 4 项，暖黑曜石毛玻璃 + 熔金渐变高亮，固定默认启动 `macOS`（10 秒）。
+> - **全程零代码刷屏无缝启动 + 纯净桌面**：通过 [scripts/patch_uefi_silent.py](scripts/patch_uefi_silent.py) 静音 UEFI `Sec` 清屏、46 处 `FrameBufferSerialPortLib` 显存日志、`[Si]` Logo、`UniXNU 0.1.0` 二级菜单与 `GraphicsConsoleDxe` 文本框，实现黄金树菜单直达苹果读条；配合 [scripts/enable_clean_boot.sh](scripts/enable_clean_boot.sh) 停用 `sheng-session-restorer` 与窗口恢复，实现每次重启纯净进桌面。
 >
-> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [v19 验证记录](docs/v19-verification.md) · [v18.6-cool 验证记录](docs/v18.6-cool-verification.md) · [CHANGELOG](CHANGELOG.md)
+> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [双系统 UI 定制](dualboot/kshimc/README.md) · [v20 验证记录](docs/v20-verification.md) · [v19 验证记录](docs/v19-verification.md) · [CHANGELOG](CHANGELOG.md)
 >
 > **仓库说明**：按维护约定，本仓库全量托管源码补丁、构建/打包脚本、配置和文档于 `main` 分支，**不提供 Releases、不上传 `.img` 二进制**，镜像请本地一键构建。
 
@@ -114,6 +114,11 @@
   - `kern.unixnu_ufs_ah8` 单位是**毫秒**，写 `1` 是 1ms 休眠，会引发 UFS 超时风暴（保持 `0`）；
   - `kern.unixnu_sleep_psci` 是 **PSCI 原始状态码**（只支持 `0` 或 `0x40000004`），**千万不要写 `1`**；
   - `platform-sleep` 在内核 `PE_builtin_boot_args` 内建默认是 `=1`，若不想让它自动休眠，需要在 `unixnu.toml` 里**显式写 `platform-sleep=0`**（不写不会关）。
+
+### 17. `v20` 实战避坑：HyperOS 4 槽位切换、`slot-successful:b` 重启回 Fastboot 与无刷屏静音启动
+- **A/B 槽位 `slot-successful:b: no` 导致 macOS 重启掉 Fastboot**：升级 HyperOS 4 后活跃槽位切至 `_b`；若在 Fastboot 执行 `fastboot set_active b`，高通 A/B 机制会把 `slot-successful:b` 重置为 `no` 并开启启动倒计数，而 macOS 不会调用 Android `bootctrl` 写回成功标记，倒计数耗尽后重启就会被 ABL 拦进 Fastboot。**解法**：刷入 `boot_b` 后不再重复执行 `set_active b`，进一次澎湃 OS 4 桌面即可永久把 `slot-successful:b` 置为 `yes`。
+- **macOS 下用 `clang + ld.lld` 编译 `kShimC4` 必须保留 `.relas`**：`ld.lld` 同时传 `-shared -static` 会把 `.relas` 裁成 0 条（导致裸机动态加载解引用指针直接崩溃进 Fastboot）。需去掉 `-static` 并传 `-Wl,-shared -Wl,-z,notext`（产出 ~1,519 条 `R_AARCH64_RELATIVE`），同时使用 `llvm-ar --format=gnu` 避免 macOS BSD 归档格式导致链接失败（详见 [dualboot/kshimc/README.md](dualboot/kshimc/README.md)）。
+- **macOS 重启后旧软件自动弹窗**：系统自带 `/Library/LaunchAgents/org.unixnu.sheng-session-restorer.plist`（`--manage-tal`）会在登录后自动恢复旧应用。运行 [scripts/enable_clean_boot.sh](scripts/enable_clean_boot.sh) 停用该服务并锁定空 `com.apple.loginwindow.<UUID>.plist` 即可彻底纯净启动。
 
 ### 14. 原生 16K (`v13` → `v14`) 踩坑与稳定底座
 - **16K `vm_compression_limit`**：4K 的 `1048576` 在 16K 页下等于 16 GiB 会撑爆 `kernel_map`（`vm_kern.c:3241` panic），必须设为 **`163840`**（2.5 GiB）。

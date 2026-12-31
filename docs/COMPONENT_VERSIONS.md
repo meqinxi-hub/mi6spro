@@ -1,11 +1,29 @@
-# 当前实机在用版本：`v19`（原生 16 KiB）组件清单与配置说明
+# 当前实机在用版本：`v20`（原生 16 KiB · HyperOS 4 `OS4.0.4.0` · 黄金树静音双系统）组件清单
 
-> 当前生产/日用主线为 **`v19`**（`2026-12-30` 构建并刷入 `boot_a` + `boot_b` 实机验证，详见 `docs/v19-verification.md` 与 `patches/v19/README.md`）。
-> 历史版本（v11 4K、v13、v14、v15、v18.4、v18.5、v18.6-cool）见下文与 `CHANGELOG.md`。
+> 当前生产/日用主线为 **`v20`**（`2026-12-31` ~ `2027-01-01` 构建并刷入 `boot_b` + `boot_a` 实机验证，详见 `docs/v20-verification.md`、`dualboot/kshimc/README.md` 与 `patches/v20/submodule-pins.json`）。
+> 历史版本（v11 4K、v13、v14、v15、v18.4、v18.5、v18.6-cool、v19）见下文与 `CHANGELOG.md`。
 
 ---
 
-## 0. `v19` 核心组件精确版本（2026-12-30）
+## `v20` 核心组件精确版本（2027-01-01）
+
+| 组件 | 精确 Commit / 版本 | 核心更新 |
+| :--- | :--- | :--- |
+| `UniXNU` | `bc21736e` | 基于 `v19`（`864b6aff`），pin `AppleKeyStoreState #14`（`609b1eb`） |
+| `UniXNU-sheng` | `7c9d94de` | 合入 `#385`（`96bfd4a`：支持 `OS4.0.24` / `OS4.0.4.0` / `OS1.0.1.0` 三固件 `battmgr` 快充自适应）+ `ShengChargeAuth.host_role_sent` 兼容修复 + `v19` DPU 4 层直扫与温和突发调频 |
+| `ShengUfs` | `43b6abb` | 合入 `#29/#30`（SCSI residual 校验 + 日志窗口防下溢），保留双系统 `"macos"` GPT 分区 |
+| `QcomIris` | `766752f` | 合入 `#13`（固件初始化超时/拒绝自动恢复）+ `#4/#5/#8` |
+| `NativeTouchID` | `2ccaa14` | 合入 `#2/#3`（修复新录入指纹默认名称与用户态集成） |
+| `AppleKeyStoreState` | `609b1eb` | 合入 `#14`（无密码 keybag 可选上报已解锁状态）+ `#13` selector 42 |
+| `NativeMetal` | `86303fe` | 基于 `2ff51c4` + `#134/#157/#117/#152`（IR3 内存 LRU 缓存），16 KiB 签名 CDHash `0a6f4b8cbab2faadfb06543bd3fa88c5511d6a12`，339 条缓存 |
+| `Adreno740` / `GopFramebuffer` / `Ath12kWifi` / `QcomCamera` | `9bf9160` / `9c23b50` / `b8a1ef0` / `96de4b5` | 继承 `v19` 已验证全量稳定驱动 |
+| `kShimC4` 自定义运行时 | 4 MiB（`702300f3...`） | 黄金树中文 4 项极简界面（`dualboot/kshimc/`），固定默认 10 秒启动 `macOS`，1,519 条 `R_AARCH64_RELATIVE` |
+| 静音 UEFI 内核 | `v12-uefi-kernel-16k-silent.bin`（`4,925,160` B） | `scripts/patch_uefi_silent.py`（5 处静音补丁，零代码刷屏、零小代码框、零 `[Si]` Logo、零二级菜单） |
+| 最终 `boot_b` / `boot_a` | `131,784,704` B / `78,561,280` B | SHA256 `160c90eae5f3abbd...` / `2a6589f224310cce...`（配置文件 `configs/unixnu-v20-16k.toml`） |
+
+---
+
+## 0. 历史版本 `v19` 核心组件精确版本（2026-12-30）
 
 | 组件 | 精确 Commit / 版本 | 核心更新 |
 | :--- | :--- | :--- |

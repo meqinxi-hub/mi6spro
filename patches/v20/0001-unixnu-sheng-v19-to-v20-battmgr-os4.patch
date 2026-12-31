@@ -1,0 +1,1418 @@
+diff --git a/package/ShengBattery.cpp b/package/ShengBattery.cpp
+index 79719d7..8a1945c 100644
+--- a/package/ShengBattery.cpp
++++ b/package/ShengBattery.cpp
+@@ -178,6 +178,40 @@ class AppleSmartBattery : public IOPMPowerSource {
+     // Alt Mode. Enabled by default when DP PAN is active; override with dp-uor=0.
+     bool dpSwapEnabled = true, dpSwapArmed = false;
+     uint32_t dpSwapSentGen = 0, dpSwapRetries = 0;
++    uint8_t battFwVariant = ShengBattFwOs4024;
++    bool battFwPinned = false;
++    uint8_t lastLoggedFwState = 0xffu, lastLoggedFwVariant = 0xffu;
++    static_assert((int)ShengBattFwOs4024 == (int)ShengChargeFwOs4024 &&
++                  (int)ShengBattFwOs4040 == (int)ShengChargeFwOs4040 &&
++                  (int)ShengBattFwOs1 == (int)ShengChargeFwOs1 &&
++                  (int)ShengBattFwCount == (int)ShengChargeFwCount,
++                  "ShengBattmgr and ShengChargeAuth firmware variant enums must stay aligned");
++
++    void drainInboxRing() {
++        if (!ringLock) return;
++        IOSimpleLockLock(ringLock);
++        ringHead = 0;
++        ringCount = 0;
++        IOSimpleLockUnlock(ringLock);
++    }
++
++    void syncFwAuthState() {
++        const int writesOk = sheng_battmgr_fw_writes_allowed(&bm);
++        sheng_charge_auth_set_fw_writes_allowed(&auth, writesOk);
++        if (!sheng_battmgr_fw_probing(&bm) && !auth.pending) {
++            sheng_charge_auth_set_fw_variant(&auth, bm.fw_variant);
++            if (bm.fw_state != lastLoggedFwState || bm.fw_variant != lastLoggedFwVariant) {
++                lastLoggedFwState = bm.fw_state;
++                lastLoggedFwVariant = bm.fw_variant;
++                if (writesOk) {
++                    IOLog("sheng battery: fw variant=%u state=%u\n", (unsigned)bm.fw_variant, (unsigned)bm.fw_state);
++                } else {
++                    IOLog("sheng battery: fw variant unknown (state=%u valid=0x%x err=%u); BOARD_SET writes disabled (pin with batt-fw=0|1|2)\n",
++                          (unsigned)bm.fw_state, (unsigned)bm.fw_probe_valid_mask, (unsigned)bm.fw_probe_had_error);
++                }
++            }
++        }
++    }
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
+     IONotifier *sleepNotifier = nullptr;
+@@ -638,11 +672,13 @@ class AppleSmartBattery : public IOPMPowerSource {
+ 
+     void pump() {
+         if (!wasUp) return;
+-        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 ||
++        if (auth.pending || bm.fw_probe_in_flight || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 ||
+             bm.suspend_in_flight >= 0 || bm.thermal_in_flight >= 0 || bm.fcc_in_flight != 0u) return;
++        syncFwAuthState();
+         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
+         uint32_t n = sheng_battmgr_next(&bm, out);
+-        if (!n) {
++        const int writesOk = sheng_battmgr_fw_writes_allowed(&bm);
++        if (!n && writesOk) {
+             if (auth.state == ChargeHostRole) {
+                 // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
+                 // skip MiPPS DR_Swap so ADSP does not disrupt the active DisplayPort Alt-Mode session.
+@@ -662,7 +698,7 @@ class AppleSmartBattery : public IOPMPowerSource {
+             }
+             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
+         }
+-        if (!n) {
++        if (!n && writesOk) {
+             const uint32_t delay = sheng_charge_auth_wait_ms(&auth, chargeNowMs());
+             if (delay) authTimer->setTimeoutMS(delay);
+         }
+@@ -1045,8 +1081,14 @@ class AppleSmartBattery : public IOPMPowerSource {
+                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
+                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
+                 self->lastChargeFaulted = false;
++                self->drainInboxRing();
+                 sheng_battmgr_init(&self->bm);
++                if (self->battFwPinned) sheng_battmgr_set_fw_variant(&self->bm, self->battFwVariant);
++                else sheng_battmgr_enable_fw_probe(&self->bm);
++                self->lastLoggedFwState = self->lastLoggedFwVariant = 0xffu;
+                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
++                sheng_charge_auth_set_fw_variant(&self->auth, self->bm.fw_variant);
++                sheng_charge_auth_set_fw_writes_allowed(&self->auth, sheng_battmgr_fw_writes_allowed(&self->bm));
+                 self->cableKnown = self->usbDisconnected = false;
+                 self->bm.sdp_limit_ua = self->sdpLimit;
+                 self->wasUp = false;
+@@ -1095,8 +1137,14 @@ class AppleSmartBattery : public IOPMPowerSource {
+                 self->acDebounce.drop_pending = 0; self->acDebounce.confirms = 0;
+                 self->lastSmartChgMode = self->lastSmartChgPct = 0;
+                 self->lastChargeFaulted = false;
++                self->drainInboxRing();
+                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
++                if (self->battFwPinned) sheng_battmgr_set_fw_variant(&self->bm, self->battFwVariant);
++                else sheng_battmgr_enable_fw_probe(&self->bm);
++                self->lastLoggedFwState = self->lastLoggedFwVariant = 0xffu;
+                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
++                sheng_charge_auth_set_fw_variant(&self->auth, self->bm.fw_variant);
++                sheng_charge_auth_set_fw_writes_allowed(&self->auth, sheng_battmgr_fw_writes_allowed(&self->bm));
+                 self->cableKnown = self->usbDisconnected = false;
+             }
+         }
+@@ -1221,6 +1269,27 @@ class AppleSmartBattery : public IOPMPowerSource {
+ public:
+     bool startBattery() {
+         sheng_battmgr_init(&bm);
++        uint32_t fwVar = 0;
++        lastLoggedFwState = lastLoggedFwVariant = 0xffu;
++        if (PE_parse_boot_argn("batt-fw", &fwVar, sizeof fwVar)) {
++            if (fwVar < ShengBattFwCount) {
++                battFwPinned = true;
++                battFwVariant = static_cast<uint8_t>(fwVar);
++                sheng_battmgr_set_fw_variant(&bm, battFwVariant);
++                lastLoggedFwState = bm.fw_state;
++                lastLoggedFwVariant = bm.fw_variant;
++                IOLog("sheng battery: fw variant=%u pinned via batt-fw\n", (unsigned)battFwVariant);
++            } else {
++                battFwPinned = false;
++                battFwVariant = ShengBattFwOs4024;
++                sheng_battmgr_enable_fw_probe(&bm);
++                IOLog("sheng battery: ignoring invalid batt-fw=%u, using read-only auto-probe\n", (unsigned)fwVar);
++            }
++        } else {
++            battFwPinned = false;
++            battFwVariant = ShengBattFwOs4024;
++            sheng_battmgr_enable_fw_probe(&bm);
++        }
+         sheng_battmgr_ac_debounce_init(&acDebounce);
+         sheng_ct_init(&chargeThermal);
+         uint32_t authentication = 1;
+@@ -1239,6 +1308,8 @@ public:
+             sheng_battmgr_set_thermal_level(&bm, 0);
+         }
+         sheng_charge_auth_init(&auth, chargeAuthEnabled ? &kChargeCrypto : nullptr);
++        sheng_charge_auth_set_fw_variant(&auth, bm.fw_variant);
++        sheng_charge_auth_set_fw_writes_allowed(&auth, sheng_battmgr_fw_writes_allowed(&bm));
+         uint32_t ma = 0;
+         if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
+         sdpLimit = bm.sdp_limit_ua;
+diff --git a/package/ShengBattmgr.c b/package/ShengBattmgr.c
+index 2813fd2..f218d22 100644
+--- a/package/ShengBattmgr.c
++++ b/package/ShengBattmgr.c
+@@ -58,6 +58,172 @@ static void header(uint8_t *out, uint32_t opcode)
+     put32(out + 8, opcode);
+ }
+ 
++static uint8_t sanitize_fw_variant(uint8_t variant)
++{
++    return variant < ShengBattFwCount ? variant : (uint8_t)ShengBattFwOs4024;
++}
++
++uint8_t sheng_battmgr_field_prop(uint8_t variant, unsigned field)
++{
++    if (field >= BmFields) return 0u;
++    const uint8_t v = sanitize_fw_variant(variant);
++    if (v == ShengBattFwOs4040) {
++        switch (field) {
++        case BmSlaveAuthentic:  return 0xa6u;
++        case BmGauge2Remaining: return 0xa7u;
++        case BmGauge2Full:      return 0xa8u;
++        default: break;
++        }
++    } else if (v == ShengBattFwOs1) {
++        switch (field) {
++        case BmGauge1Remaining: return 0x86u;
++        case BmGauge1Full:      return 0x87u;
++        case BmSlaveAuthentic:  return 0x9du;
++        case BmGauge2Remaining: return 0x9eu;
++        case BmGauge2Full:      return 0x9fu;
++        case BmPdVerified:      return 0x14u;
++        case BmInputSuspend:    return SHENG_BATTMGR_INPUT_SUSPEND_OS1;
++        case BmPowerMax:        return 0x2du;
++        default: break;
++        }
++    }
++    return kFields[field].property;
++}
++
++uint8_t sheng_battmgr_keyboard_prop(uint8_t variant)
++{
++    const uint8_t v = sanitize_fw_variant(variant);
++    if (v == ShengBattFwOs4040) return SHENG_BATTMGR_KEYBOARD_PLUGIN_OS4040;
++    if (v == ShengBattFwOs1) return SHENG_BATTMGR_KEYBOARD_PLUGIN_OS1;
++    return SHENG_BATTMGR_KEYBOARD_PLUGIN;
++}
++
++static const uint8_t kFwProbeProps[SHENG_BATTMGR_FW_PROBE_COUNT] = {
++    0x86u, 0x87u, 0x8au, 0x8bu, 0x9du, 0x9eu, 0x9fu, 0xa6u, 0xa7u, 0xa8u
++};
++enum {
++    FwProbe86 = 0, FwProbe87 = 1, FwProbe8a = 2, FwProbe8b = 3,
++    FwProbe9d = 4, FwProbe9e = 5, FwProbe9f = 6,
++    FwProbeA6 = 7, FwProbeA7 = 8, FwProbeA8 = 9
++};
++
++static void start_fw_probe_pass(ShengBattmgr *b)
++{
++    b->fw_state = ShengBattFwStateProbing;
++    b->fw_probe_cursor = 0;
++    b->fw_probe_in_flight = 0;
++    b->fw_probe_valid_mask = 0;
++    b->fw_probe_had_error = 0;
++    for (unsigned i = 0; i < SHENG_BATTMGR_FW_PROBE_COUNT; ++i) b->fw_probe_vals[i] = 0;
++}
++
++void sheng_battmgr_set_fw_variant(ShengBattmgr *b, uint8_t variant)
++{
++    if (!b || sheng_battmgr_busy(b)) return;
++    b->fw_variant = sanitize_fw_variant(variant);
++    b->fw_state = ShengBattFwStatePinned;
++    b->fw_probe_cursor = SHENG_BATTMGR_FW_PROBE_COUNT;
++    b->fw_probe_in_flight = 0;
++    b->fw_probe_had_error = 0;
++}
++
++void sheng_battmgr_enable_fw_probe(ShengBattmgr *b)
++{
++    if (!b || sheng_battmgr_busy(b)) return;
++    b->fw_variant = ShengBattFwOs4024;
++    b->fw_probe_retries = 0;
++    start_fw_probe_pass(b);
++}
++
++int sheng_battmgr_fw_probing(const ShengBattmgr *b)
++{
++    return b && b->fw_state == ShengBattFwStateProbing;
++}
++
++int sheng_battmgr_fw_writes_allowed(const ShengBattmgr *b)
++{
++    return b && (b->fw_state == ShengBattFwStatePinned || b->fw_state == ShengBattFwStateDetected);
++}
++
++int sheng_battmgr_smart_chg_allowed(const ShengBattmgr *b)
++{
++    /* SMART_CHG=0x70 is verified on OS4.0.24 and OS4.0.4.0 (Issue #259 objdump),
++     * but NOT verified on OS1.0.1.0 (PR #198) where board properties shift negatively. */
++    return sheng_battmgr_fw_writes_allowed(b) && b->fw_variant != ShengBattFwOs1;
++}
++
++static int plausible_cell_fcc(int32_t fcc)
++{
++    /* Match snapshot()'s >= 1000 floor for degraded mAh cells (1000..7500 mAh) and uAh units (1..7.5 Ah). */
++    return (fcc >= 1000 && fcc <= 7500) || (fcc >= 1000000 && fcc <= 7500000);
++}
++
++static int plausible_cell_pair(int32_t rm, int32_t fcc)
++{
++    if (!plausible_cell_fcc(fcc) || rm < 0) return 0;
++    const int64_t margin = fcc >= 100000 ? 500000 : 500;
++    return (int64_t)rm <= (int64_t)fcc + margin;
++}
++
++int sheng_battmgr_detect_fw_variant(const int32_t vals[SHENG_BATTMGR_FW_PROBE_COUNT], uint16_t valid_mask)
++{
++    if (!vals) return -1;
++#define PV_OK(idx) (((valid_mask) & (1u << (idx))) != 0u)
++    /* OS4.0.24 / OS4.0.4.0 share FG1 at 0x8a/0x8b (qti_battery_charger.ko objdump in Issue #259).
++     *   OS4.0.4.0: 0xa6 is SlaveAuthentic (0..1), 0xa7/0xa8 are FG2 remaining/FCC.
++     *   OS4.0.24:  0xa6/0xa7 are FG2 remaining/FCC, 0xa8 is FG2 temperature (deci-C, may be negative < 0 C, never FCC).
++     * OS1.0.1.0 (PR #198): FG1 at 0x86/0x87, 0x8b is FG1_FAST_CHARGE (never FCC),
++     *   0x9d is SlaveAuthentic (0..1), and 0x9e/0x9f are FG2 remaining/FCC.
++     * Validity comes strictly from valid_mask (result == 0), never from an in-band -1 sentinel. */
++    const int fg1_os4 = PV_OK(FwProbe8a) && PV_OK(FwProbe8b) &&
++                        plausible_cell_pair(vals[FwProbe8a], vals[FwProbe8b]);
++    const int os4040 = fg1_os4 &&
++                       PV_OK(FwProbeA6) && (vals[FwProbeA6] == 0 || vals[FwProbeA6] == 1) &&
++                       PV_OK(FwProbeA7) && PV_OK(FwProbeA8) &&
++                       plausible_cell_pair(vals[FwProbeA7], vals[FwProbeA8]);
++    const int os4024 = fg1_os4 &&
++                       PV_OK(FwProbeA6) && PV_OK(FwProbeA7) &&
++                       plausible_cell_pair(vals[FwProbeA6], vals[FwProbeA7]) &&
++                       PV_OK(FwProbeA8) && !plausible_cell_fcc(vals[FwProbeA8]);
++    const int os1 = PV_OK(FwProbe86) && PV_OK(FwProbe87) &&
++                    plausible_cell_pair(vals[FwProbe86], vals[FwProbe87]) &&
++                    PV_OK(FwProbe9d) && (vals[FwProbe9d] == 0 || vals[FwProbe9d] == 1) &&
++                    PV_OK(FwProbe9e) && PV_OK(FwProbe9f) &&
++                    plausible_cell_pair(vals[FwProbe9e], vals[FwProbe9f]) &&
++                    PV_OK(FwProbe8b) && !plausible_cell_fcc(vals[FwProbe8b]);
++#undef PV_OK
++    const int matches = os4040 + os4024 + os1;
++    if (matches != 1) return -1;
++    if (os4040) return ShengBattFwOs4040;
++    if (os4024) return ShengBattFwOs4024;
++    return ShengBattFwOs1;
++}
++
++static const uint64_t kBoardFieldValidMask =
++    (UINT64_C(1) << BmGauge1Remaining) | (UINT64_C(1) << BmGauge1Full) |
++    (UINT64_C(1) << BmGauge2Remaining) | (UINT64_C(1) << BmGauge2Full) |
++    (UINT64_C(1) << BmRealType) | (UINT64_C(1) << BmPowerMax) |
++    (UINT64_C(1) << BmPdVerified) | (UINT64_C(1) << BmAuthentic) |
++    (UINT64_C(1) << BmSlaveAuthentic) | (UINT64_C(1) << BmInputSuspend) |
++    (UINT64_C(1) << BmSmartChg);
++
++static void finish_fw_probe(ShengBattmgr *b)
++{
++    const int det = sheng_battmgr_detect_fw_variant(b->fw_probe_vals, b->fw_probe_valid_mask);
++    if (det >= 0) {
++        b->fw_variant = (uint8_t)det;
++        b->fw_state = ShengBattFwStateDetected;
++        b->fw_probe_had_error = 0;
++        /* Drop any board fields previously cached under fallback OS4.0.24 IDs and force slow fields
++         * (including BmSlaveAuthentic) to refresh immediately under the newly confirmed variant table. */
++        b->valid &= ~kBoardFieldValidMask;
++        b->slow_due = 1;
++    } else {
++        b->fw_variant = ShengBattFwOs4024;
++        b->fw_state = ShengBattFwStateUnknownFallback;
++    }
++}
++
+ static uint32_t smart_chg_payload(const ShengBattmgr *b, int8_t action)
+ {
+     if (action == 1) {
+@@ -173,7 +339,7 @@ void sheng_battmgr_set_fcc_ua(ShengBattmgr *b, uint32_t fcc_ua)
+ int sheng_battmgr_busy(const ShengBattmgr *b)
+ {
+     if (!b) return 0;
+-    return b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 ||
++    return b->fw_probe_in_flight || b->in_flight || b->limit_in_flight || b->keyboard_in_flight >= 0 ||
+            b->suspend_in_flight >= 0 || b->thermal_in_flight >= 0 || b->fcc_in_flight != 0u;
+ }
+ 
+@@ -202,6 +368,11 @@ static void advance(ShengBattmgr *b)
+ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
+ {
+     if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
++    if (b->fw_state == ShengBattFwStateUnknownFallback && b->fw_probe_had_error &&
++        b->fw_probe_retries < SHENG_BATTMGR_FW_PROBE_MAX_RETRIES) {
++        b->fw_probe_retries++;
++        start_fw_probe_pass(b);
++    }
+     b->keyboard_tries = 0;  /* periodic cycles retry an unacknowledged state, at most three sends per cycle */
+     b->thermal_tries = 0;
+     b->fcc_tries = 0;
+@@ -214,17 +385,28 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
+ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
+ {
+     if (sheng_battmgr_busy(b)) return 0;
+-    if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
++    if (b->fw_state == ShengBattFwStateProbing && b->fw_probe_cursor < SHENG_BATTMGR_FW_PROBE_COUNT) {
++        header(out, SHENG_BATTMGR_OP_BOARD_GET);
++        put32(out + 12, 0);
++        put32(out + 16, kFwProbeProps[b->fw_probe_cursor]);
++        put32(out + 20, 0);
++        b->fw_probe_in_flight = 1;
++        return SHENG_BATTMGR_REQUEST_BYTES;
++    }
++    const int writes_ok = sheng_battmgr_fw_writes_allowed(b);
++    if (writes_ok && b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
+         header(out, SHENG_BATTMGR_OP_BOARD_SET);
+         put32(out + 12, 0);
+-        put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
++        put32(out + 16, sheng_battmgr_keyboard_prop(b->fw_variant));
+         put32(out + 20, (uint32_t)b->keyboard_wanted);
+         b->keyboard_in_flight = b->keyboard_wanted;
+         b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
+         b->keyboard_tries++;
+         return SHENG_BATTMGR_REQUEST_BYTES;
+     }
+-    if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
++    const int smart_chg_ok = sheng_battmgr_smart_chg_allowed(b);
++    if (smart_chg_ok && b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked &&
++        b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
+         if (b->suspend_wanted == 1 && b->smart_chg_mode == 0) b->smart_chg_mode = 1;
+         if (b->suspend_wanted == 0 && b->smart_chg_clear_stage == 0) b->smart_chg_clear_stage = 1;
+         const uint32_t val = smart_chg_payload(b, b->suspend_wanted);
+@@ -271,7 +453,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
+     if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
+     header(out, kFields[b->cursor].opcode);
+     put32(out + 12, 0);
+-    put32(out + 16, kFields[b->cursor].property);
++    put32(out + 16, sheng_battmgr_field_prop(b->fw_variant, b->cursor));
+     put32(out + 20, 0);
+     b->in_flight = 1;
+     return SHENG_BATTMGR_REQUEST_BYTES;
+@@ -285,27 +467,17 @@ static uint32_t wanted_limit(const ShengBattmgr *b, int port)
+ }
+ 
+ /* After a cycle: match SharkyWoA bm_evaluate_sdp_cdp_icl(): never touch ICL on PD/PD_DRP/PD_PPS
+- * (6..8) ports; otherwise prefer RealType over UsbAdapter/UsbType for SDP/CDP limits, up to 3 tries.
+- * Always clear limit_due when the port is offline or not SDP/CDP so a queued write from a transient
+- * pre-negotiation reading is never applied to a PD charger. */
++ * (6..8) ports; otherwise prefer RealType over UsbAdapter/UsbType for SDP/CDP limits, up to 3 tries. */
+ static void check_limit(ShengBattmgr *b)
+ {
+-    if (!((b->valid >> BmUsbOnline) & 1u) || !b->value[BmUsbOnline]) {
+-        b->limit_due = 0; b->limit_port = -1; b->limit_tries = 0; return;
+-    }
+     const int adap = (b->valid >> BmUsbAdapter) & 1u ? b->value[BmUsbAdapter] : 0;
+-    const int real_type = (b->valid >> BmRealType) & 1u ? b->value[BmRealType] : 0;
+-    const int usb_type = (b->valid >> BmUsbType) & 1u ? b->value[BmUsbType] : 0;
+-    if (adap == 6 || adap == 7 || adap == 8 || real_type == 6 || real_type == 7 || real_type == 8 ||
+-        usb_type == 6 || usb_type == 7 || usb_type == 8) {
+-        b->limit_due = 0;
+-        return;
+-    }
++    if (adap == 6 || adap == 7 || adap == 8) return;
++    const int real_type = (sheng_battmgr_fw_writes_allowed(b) && ((b->valid >> BmRealType) & 1u)) ? b->value[BmRealType] : 0;
+     const int port = real_type > 0 ? real_type : (adap > 0 ? adap : ((b->valid >> BmUsbType) & 1u ? b->value[BmUsbType] : 0));
+-    if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0; b->limit_due = 0;}
++    if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
+     const uint32_t want = wanted_limit(b, port);
+-    if (!want || b->limit_tries >= 3) {b->limit_due = 0; return;}
+-    if ((b->valid >> BmUsbLimit) & 1u && b->value[BmUsbLimit] >= (int32_t)want - 100000) {b->limit_due = 0; return;}  /* 100 mA under it: input limiting */
++    if (!want || b->limit_tries >= 3) return;
++    if ((b->valid >> BmUsbLimit) & 1u && b->value[BmUsbLimit] >= (int32_t)want - 100000) return;  /* 100 mA under it: input limiting */
+     b->limit_due = want;
+ }
+ 
+@@ -456,6 +628,18 @@ static int finish(ShengBattmgr *b)
+ 
+ void sheng_battmgr_timeout(ShengBattmgr *b)
+ {
++    if (!b) return;
++    if (b->fw_probe_in_flight) {
++        b->fw_probe_in_flight = 0;
++        b->timeouts++;
++        b->fw_probe_had_error = 1;
++        if (b->fw_probe_cursor < SHENG_BATTMGR_FW_PROBE_COUNT) {
++            b->fw_probe_valid_mask &= (uint16_t)~(1u << b->fw_probe_cursor);
++            b->fw_probe_cursor++;
++        }
++        if (b->fw_probe_cursor >= SHENG_BATTMGR_FW_PROBE_COUNT) finish_fw_probe(b);
++        return;
++    }
+     if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
+     if (b->suspend_in_flight >= 0) {
+         const int8_t sent = b->suspend_in_flight;
+@@ -500,7 +684,7 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
+     if (opcode == SHENG_BATTMGR_OP_BOARD_SET) {
+         if (length < 24) {b->ignored++; return BmIgnored;}
+         const uint32_t prop = le32(data + 12);
+-        if (prop == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
++        if (prop == sheng_battmgr_keyboard_prop(b->fw_variant)) {
+             if (b->keyboard_in_flight < 0) {b->ignored++; return BmIgnored;}
+             b->keyboard_result = (int32_t)le32(data + 20);
+             if (!b->keyboard_result) {
+@@ -593,9 +777,31 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
+         sheng_battmgr_refresh(b, 0);  /* read the limit back */
+         return BmAnswer;
+     }
++    if (b->fw_state == ShengBattFwStateProbing && b->fw_probe_in_flight) {
++        if (length < 24 || opcode != SHENG_BATTMGR_OP_BOARD_GET ||
++            b->fw_probe_cursor >= SHENG_BATTMGR_FW_PROBE_COUNT ||
++            le32(data + 12) != kFwProbeProps[b->fw_probe_cursor]) {
++            b->ignored++;
++            return BmIgnored;
++        }
++        b->responses++;
++        const uint32_t value = le32(data + 16), result = le32(data + 20);
++        if (result) {
++            b->errors++;
++            b->fw_probe_had_error = 1;
++            b->fw_probe_valid_mask &= (uint16_t)~(1u << b->fw_probe_cursor);
++        } else {
++            b->fw_probe_vals[b->fw_probe_cursor] = (int32_t)value;
++            b->fw_probe_valid_mask |= (uint16_t)(1u << b->fw_probe_cursor);
++        }
++        b->fw_probe_in_flight = 0;
++        b->fw_probe_cursor++;
++        if (b->fw_probe_cursor >= SHENG_BATTMGR_FW_PROBE_COUNT) finish_fw_probe(b);
++        return BmAnswer;
++    }
+     if (b->cursor == NO_CYCLE || b->cursor >= BmFields || !b->in_flight || length < 24) {b->ignored++; return BmIgnored;}
+     const uint32_t property = le32(data + 12), value = le32(data + 16), result = le32(data + 20);
+-    if (opcode != kFields[b->cursor].opcode || property != kFields[b->cursor].property) {b->ignored++; return BmIgnored;}
++    if (opcode != kFields[b->cursor].opcode || property != sheng_battmgr_field_prop(b->fw_variant, b->cursor)) {b->ignored++; return BmIgnored;}
+     b->responses++;
+     if (result) {
+         b->errors++;
+@@ -632,7 +838,11 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
+     s->external_known = HAS(BmUsbOnline);
+     s->status_known = HAS(BmStatus);
+     s->external = HAS(BmUsbOnline) && V(BmUsbOnline) != 0;
+-    const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full);
++    const int fw_ok = sheng_battmgr_fw_writes_allowed(b);
++    const int gauges = fw_ok &&
++                       HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full) &&
++                       V(BmGauge1Remaining) >= 0 && V(BmGauge1Full) >= 1000 &&
++                       V(BmGauge2Remaining) >= 0 && V(BmGauge2Full) >= 1000;
+     const int64_t remaining = gauges ? (int64_t)(uint32_t)V(BmGauge1Remaining) + (uint32_t)V(BmGauge2Remaining) : 0;
+     const int64_t full = gauges ? (int64_t)(uint32_t)V(BmGauge1Full) + (uint32_t)V(BmGauge2Full) : 0;
+     int percent = full > 0 ? (int)((remaining * 100 + full / 2) / full) : HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
+@@ -643,7 +853,7 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
+     int adapter = 0;
+     if (s->external) {
+         adapter = HAS(BmUsbAdapter) && V(BmUsbAdapter) > 0 ? V(BmUsbAdapter) : HAS(BmUsbType) ? V(BmUsbType) : 0;
+-        if (adapter < 6 && HAS(BmRealType) && V(BmRealType) >= 6 && V(BmRealType) <= 8) adapter = V(BmRealType);
++        if (fw_ok && adapter < 6 && HAS(BmRealType) && V(BmRealType) >= 6 && V(BmRealType) <= 8) adapter = V(BmRealType);
+     }
+     /* A weak 500 mA SDP computer port with net battery drain is connected externally, not actively charging. */
+     const int sdp_net_discharge = s->external && adapter == 1 && HAS(BmCurrent) && s->current_ma < -50;
+@@ -657,8 +867,8 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
+     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
+     s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
+     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;
+-    s->raw_mah = gauges && remaining > 0 ? (int)(remaining > 100000 ? remaining / 1000 : remaining)
+-                                         : HAS(BmCharge) ? V(BmCharge) / 1000 : 0;
++    s->raw_mah = gauges && remaining >= 0 ? (int)(full > 100000 ? remaining / 1000 : remaining)
++                                          : HAS(BmCharge) ? V(BmCharge) / 1000 : 0;
+     s->full_mah = HAS(BmFull) ? V(BmFull) / 1000 : 0;
+     s->design_mah = HAS(BmDesign) ? V(BmDesign) / 1000 : 0;
+     s->cycles = HAS(BmCycles) ? V(BmCycles) : 0;
+@@ -672,8 +882,8 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
+         if (s->adapter_mv < 0) s->adapter_mv = 0;
+         if (s->adapter_ma < 0) s->adapter_ma = -s->adapter_ma;
+         const int measured_watts = (int)(((int64_t)s->adapter_mv * s->adapter_ma + 500000) / 1000000);
+-        const int verified_pd = adapter >= 6 && adapter <= 8 && HAS(BmPdVerified) && V(BmPdVerified) != 0;
+-        s->adapter_watts = HAS(BmPowerMax) && V(BmPowerMax) > 0 && (verified_pd || measured_watts <= 0)
++        const int verified_pd = fw_ok && adapter >= 6 && adapter <= 8 && HAS(BmPdVerified) && V(BmPdVerified) != 0;
++        s->adapter_watts = fw_ok && HAS(BmPowerMax) && V(BmPowerMax) > 0 && (verified_pd || measured_watts <= 0)
+             ? V(BmPowerMax) : measured_watts;
+     } else {
+         s->adapter_family = 0;
+diff --git a/package/ShengBattmgr.h b/package/ShengBattmgr.h
+index b7afca7..57977a4 100644
+--- a/package/ShengBattmgr.h
++++ b/package/ShengBattmgr.h
+@@ -37,6 +37,30 @@ extern "C" {
+ #define SHENG_SMART_CHG_GLOBAL_ENABLE 0x11u
+ #define SHENG_SMART_CHG_GLOBAL_DISABLE 0x10u
+ #define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u
++#define SHENG_BATTMGR_KEYBOARD_PLUGIN_OS4040 0xe5u
++#define SHENG_BATTMGR_KEYBOARD_PLUGIN_OS1 0xdcu
++#define SHENG_BATTMGR_INPUT_SUSPEND_OS1 0x26u
++
++/* HyperOS firmware variants verified across physical sheng units (Issue #259 / PR #198):
++ *   Os4024 (default): HyperOS 2/3 & OS4.0.24 (v1.1.2 baseline)
++ *   Os4040:           HyperOS OS4.0.4.0.XNXCNXM (qti_battery_charger.ko objdump + 3 units in #259:
++ *                     0x03..0x8b unshifted; 0xa5..0xe4 shifted +1: slave_auth=0xa6, fg2=0xa7/0xa8, kb=0xe5)
++ *   Os1:              HyperOS OS1.0.1.0 (PR #198 device-verified: fg1=0x86/0x87, fg2=0x9e/0x9f,
++ *                     slave_auth=0x9d, pd_verified=0x14, input_suspend=0x26, power_max=0x2d, kb=0xdc) */
++enum {
++    ShengBattFwOs4024 = 0,
++    ShengBattFwOs4040 = 1,
++    ShengBattFwOs1 = 2,
++    ShengBattFwCount = 3
++};
++enum {
++    ShengBattFwStatePinned = 0,
++    ShengBattFwStateProbing = 1,
++    ShengBattFwStateDetected = 2,
++    ShengBattFwStateUnknownFallback = 3
++};
++#define SHENG_BATTMGR_FW_PROBE_COUNT 10u
++#define SHENG_BATTMGR_FW_PROBE_MAX_RETRIES 3u
+ #define SHENG_BATTMGR_REQUEST_BYTES 24u
+ #define SHENG_BATTMGR_ENABLE_BYTES 28u
+ #define SHENG_BATTMGR_CHARGE_LIMIT_MIN 60u
+@@ -101,6 +125,14 @@ typedef struct {
+     uint8_t fcc_tries;
+     uint32_t fcc_sets;
+     int32_t fcc_result;
++    uint8_t fw_variant;           /* ShengBattFwOs4024 (default), ShengBattFwOs4040, or ShengBattFwOs1 */
++    uint8_t fw_state;             /* ShengBattFwStatePinned/Probing/Detected/UnknownFallback */
++    uint8_t fw_probe_cursor;      /* 0..10 read-only BOARD_GET probe index */
++    uint8_t fw_probe_in_flight;   /* 1 while awaiting a read-only firmware-probe reply */
++    uint16_t fw_probe_valid_mask; /* bit i set iff probe i answered with result == 0 */
++    uint8_t fw_probe_had_error;   /* 1 if any probe in the current pass timed out or returned non-zero result */
++    uint8_t fw_probe_retries;     /* bounded retry counter for transient boot probe errors */
++    int32_t fw_probe_vals[SHENG_BATTMGR_FW_PROBE_COUNT];
+ } ShengBattmgr;
+ 
+ /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the
+@@ -176,6 +208,24 @@ int sheng_battmgr_power_change(int *last_external, int external_known, int exter
+ int sheng_battmgr_root_ac_sync(int *root_ac_sent, int external_known, int external, int has_root);
+ /* Returns 1 when a power-change edge should request user activity (honors WakeOnACChange while panel is off). */
+ int sheng_battmgr_should_request_user_active(int power_change, int wake_on_ac, int panel_off);
++/* Select explicit HyperOS firmware property table (defaults to ShengBattFwOs4024; out-of-range clamps to default). */
++void sheng_battmgr_set_fw_variant(ShengBattmgr *b, uint8_t variant);
++/* Start read-only 10-property BOARD_GET firmware auto-detection (runs before any BOARD_SET writes). */
++void sheng_battmgr_enable_fw_probe(ShengBattmgr *b);
++/* Non-zero while read-only firmware auto-detection is still in progress. */
++int sheng_battmgr_fw_probing(const ShengBattmgr *b);
++/* Non-zero iff firmware variant is explicitly pinned or cleanly detected (gates all OP_BOARD_SET writes). */
++int sheng_battmgr_fw_writes_allowed(const ShengBattmgr *b);
++/* Non-zero iff OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG) is verified for the active variant
++ * (verified on OS4.0.24 & OS4.0.4.0 via qti_battery_charger.ko; disabled on OS1.0.1.0 & UnknownFallback). */
++int sheng_battmgr_smart_chg_allowed(const ShengBattmgr *b);
++/* Resolve board/battery/USB property ID for a field under the given firmware variant (no blind global +1). */
++uint8_t sheng_battmgr_field_prop(uint8_t variant, unsigned field);
++uint8_t sheng_battmgr_keyboard_prop(uint8_t variant);
++/* Pure read-only firmware variant classifier from 10 BOARD_GET probes
++ * ({0x86, 0x87, 0x8a, 0x8b, 0x9d, 0x9e, 0x9f, 0xa6, 0xa7, 0xa8}) and explicit result==0 valid_mask;
++ * returns ShengBattFwOs1 / ShengBattFwOs4040 / ShengBattFwOs4024 when exactly one variant matches, else -1. */
++int sheng_battmgr_detect_fw_variant(const int32_t vals[SHENG_BATTMGR_FW_PROBE_COUNT], uint16_t valid_mask);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/package/ShengChargeAuth.c b/package/ShengChargeAuth.c
+index 3ad07e6..c407295 100644
+--- a/package/ShengChargeAuth.c
++++ b/package/ShengChargeAuth.c
+@@ -2,8 +2,37 @@
+ #include "ShengChargeAuth.h"
+ #include <string.h>
+ 
+-enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3, SlaveAuthentic = 0xa5,
+-      PdVerified = 0x18, FastchgMode = 0x2b, VdmState = 0x1a};
++enum {Owner = 32778, Get = 0x50, Set = 0x51, VerifyDigest = 1, Authentic = 3};
++typedef struct {
++    uint8_t slave_authentic, pd_verified, fastchg_mode, vdm_state;
++    uint8_t vdm_base, vdm_digest, verified, compensation, reverse, adapter_id, adapter_svid, pdo2;
++    uint8_t diag[ChargeDiagnosticCount];
++} ChargeFwProps;
++static const ChargeFwProps kChargeFwProps[ShengChargeFwCount] = {
++    [ShengChargeFwOs4024] = {
++        .slave_authentic = 0xa5, .pd_verified = 0x18, .fastchg_mode = 0x2b, .vdm_state = 0x1a,
++        .vdm_base = 0x0c, .vdm_digest = 0x11, .verified = 0x12, .compensation = 0x13,
++        .reverse = 0x14, .adapter_id = 0x16, .adapter_svid = 0x17, .pdo2 = 0x19,
++        .diag = {0x17, 0x19, 0x16, 0x32, 0x33, 0x2b, 0x31, 0xe7, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x23, 0x8f, 0x0d, 0x0e, 0x0f},
++    },
++    [ShengChargeFwOs4040] = {
++        /* OS4.0.4.0.XNXCNXM: only SlaveAuthentic shifts +1 (0xa5 -> 0xa6); PD/VDM/diag IDs remain OS4.0.24. */
++        .slave_authentic = 0xa6, .pd_verified = 0x18, .fastchg_mode = 0x2b, .vdm_state = 0x1a,
++        .vdm_base = 0x0c, .vdm_digest = 0x11, .verified = 0x12, .compensation = 0x13,
++        .reverse = 0x14, .adapter_id = 0x16, .adapter_svid = 0x17, .pdo2 = 0x19,
++        .diag = {0x17, 0x19, 0x16, 0x32, 0x33, 0x2b, 0x31, 0xe7, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x23, 0x8f, 0x0d, 0x0e, 0x0f},
++    },
++    [ShengChargeFwOs1] = {
++        /* OS1.0.1.0 (PR #198 verified): shifted VDM/PD/FG2 board property table. */
++        .slave_authentic = 0x9d, .pd_verified = 0x14, .fastchg_mode = 0x27, .vdm_state = 0x16,
++        .vdm_base = 0x08, .vdm_digest = 0x0d, .verified = 0x0e, .compensation = 0x0f,
++        .reverse = 0x10, .adapter_id = 0x12, .adapter_svid = 0x13, .pdo2 = 0x15,
++        .diag = {0x13, 0x15, 0x12, 0x2c, 0x2d, 0x27, 0x2b, 0xe7, 0x17, 0x18, 0x19, 0x1a, 0x1c, 0x1f, 0x8b, 0x09, 0x0a, 0x0b},
++    },
++};
++static const ChargeFwProps *fw_props(const ShengChargeAuth *a) {
++    return &kChargeFwProps[a->fw_variant < ShengChargeFwCount ? a->fw_variant : ShengChargeFwOs4024];
++}
+ enum {
+     FgRetryMs = 200,
+     FgSettleMs = 1400,
+@@ -22,10 +51,6 @@ enum {
+     MippsMaxAttempts = 3,
+     MippsRetryMs = 1000
+ };
+-static const uint8_t diagnostic_properties[ChargeDiagnosticCount] = {
+-    0x17, 0x19, 0x16, 0x32, 0x33, 0x2b, 0x31, 0xe7, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x23,
+-    0x8f, 0x0d, 0x0e, 0x0f
+-};
+ /* Public protocol constants from xiaomi-mipps-auth / SharkyWoA qcom_battmgr_mipps.c. */
+ static const char *const gauge_keys[] = {
+     "45f0f5a023b09a7437d9b85a6ea2033539321d5437b9543f3f2292e0c966d675",
+@@ -143,7 +168,7 @@ static void vdm_next(ShengChargeAuth *a, uint64_t now) {
+         a->state = ChargeVdmWrite;
+         a->due_ms = now + (a->vdm_command == 5 ? VdmReadDigestDelayMs : 5);
+     } else {
+-        /* SharkyWoA: wait 500 ms after VDM5 confirms before reading VDM5 digest (0x11). */
++        /* SharkyWoA: wait 500 ms after VDM5 confirms before reading VDM5 digest (fw_props(a)->vdm_digest). */
+         a->state = ChargeVdmDigest;
+         a->due_ms = now + VdmReadDigestDelayMs;
+     }
+@@ -152,11 +177,23 @@ void sheng_charge_auth_init(ShengChargeAuth *a, const ShengChargeCrypto *crypto)
+     memset(a, 0, sizeof *a);
+     if (crypto) {a->crypto = *crypto; a->enabled = crypto->random && crypto->hmac;}
+ }
++void sheng_charge_auth_set_fw_variant(ShengChargeAuth *a, uint8_t variant) {
++    if (!a || a->pending) return;
++    a->fw_variant = variant < ShengChargeFwCount ? variant : ShengChargeFwOs4024;
++}
++void sheng_charge_auth_set_fw_writes_allowed(ShengChargeAuth *a, int allowed) {
++    if (!a) return;
++    a->fw_writes_blocked = allowed ? 0 : 1;
++}
+ void sheng_charge_auth_reconnect(ShengChargeAuth *a, uint64_t now) {
+     const ShengChargeCrypto crypto = a->crypto;
++    const uint8_t fw_variant = a->fw_variant;
++    const uint8_t fw_writes_blocked = a->fw_writes_blocked;
+     const uint32_t generation = a->generation, pending = a->pending, opcode = a->opcode,
+                    property = a->property, bytes = a->pending_bytes;
+     sheng_charge_auth_init(a, &crypto);
++    a->fw_variant = fw_variant;
++    a->fw_writes_blocked = fw_writes_blocked;
+     a->generation = generation; a->due_ms = now;
+     if (pending) {
+         a->pending = a->cancelled = 1;
+@@ -169,7 +206,7 @@ void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uin
+         sheng_charge_auth_reconnect(a, now);
+         return;
+     }
+-    if (!a->enabled || !pd) return;
++    if (!a->enabled || a->fw_writes_blocked || !pd) return;
+     if (!a->online) {
+         a->online = 1; a->generation++; a->state = ChargeGaugeCheck; a->due_ms = now;
+     } else if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done &&
+@@ -181,7 +218,7 @@ void sheng_charge_auth_observe(ShengChargeAuth *a, int online, int usb_type, uin
+     }
+ }
+ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SHENG_CHARGE_REQUEST_BYTES]) {
+-    if (!a->online || !a->enabled || a->pending) return 0;
++    if (!a->online || !a->enabled || a->fw_writes_blocked || a->pending) return 0;
+     if ((a->state == ChargeDone || a->state == ChargeFailed) &&
+         !a->adapter_verified && a->pdo2_reprobe_due_ms != 0 && now >= a->pdo2_reprobe_due_ms) {
+         a->pdo2_reprobe_due_ms = 0;
+@@ -203,22 +240,23 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
+     }
+     if (now < a->due_ms) return 0;
+     if ((a->state == ChargeDone || a->state == ChargeFailed) && a->diagnostic_due) diagnostics(a, a->result);
++    const ChargeFwProps *p = fw_props(a);
+     switch (a->state) {
+     case ChargeGaugeCheck:
+-        return scalar(a, out, Get, a->slave ? SlaveAuthentic : Authentic, 0);
++        return scalar(a, out, Get, a->slave ? p->slave_authentic : Authentic, 0);
+     case ChargeGaugeChallenge:
+         a->crypto.random(a->challenge, 32); a->tries++;
+         request(a, out, Set, VerifyDigest, 52); memcpy(out + 16, a->challenge, 32); out[48] = a->slave; return 52;
+     case ChargeGaugeDigest:
+         request(a, out, Get, VerifyDigest, 52); out[48] = a->slave; return 52;
+     case ChargeGaugeMark:
+-        return scalar(a, out, Set, a->slave ? SlaveAuthentic : Authentic, 1);
++        return scalar(a, out, Set, a->slave ? p->slave_authentic : Authentic, 1);
+     case ChargeCheckPdVerified:
+-        return scalar(a, out, Get, PdVerified, 0);
++        return scalar(a, out, Get, p->pd_verified, 0);
+     case ChargeCheckFastchg:
+-        return scalar(a, out, Get, FastchgMode, 0);
++        return scalar(a, out, Get, p->fastchg_mode, 0);
+     case ChargeAdapterCheck:
+-        return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargePdo2) ? 0x17 : 0x19, 0);
++        return scalar(a, out, Get, a->diagnostic_valid & (1u << ChargePdo2) ? p->adapter_svid : p->pdo2, 0);
+     case ChargeHostRole:
+         if (a->host_ready > 0) {
+             a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now + HostRoleSettleMs;
+@@ -229,15 +267,15 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
+             diagnostics(a, -16);
+             return sheng_charge_auth_next(a, now, out);
+         }
+-        /* SharkyWoA: on SET_UOR error or 3000 ms timeout, fall back to probing SVID (0x17). */
++        /* SharkyWoA: on SET_UOR error or 3000 ms timeout, fall back to probing adapter SVID (fw_props(a)->adapter_svid). */
+         if (a->host_ready < 0 || now >= a->deadline_ms) {
+             a->tries = 0; a->state = ChargeAdapterCheck; a->due_ms = now;
+             return sheng_charge_auth_next(a, now, out);
+         }
+         a->due_ms = now + 50; return 0;
+     case ChargeVdmWrite:
+-        if (a->vdm_command <= 3) return scalar(a, out, Set, 0x0c + a->vdm_command, 0);
+-        request(a, out, Set, 0x0c + a->vdm_command, 32);
++        if (a->vdm_command <= 3) return scalar(a, out, Set, p->vdm_base + a->vdm_command, 0);
++        request(a, out, Set, p->vdm_base + a->vdm_command, 32);
+         if (a->vdm_command == 4) {
+             uint8_t seed[16]; unhex(seed, session_seeds[a->seed_index], 16); vdm_words(out + 16, seed);
+         } else {
+@@ -245,22 +283,22 @@ uint32_t sheng_charge_auth_next(ShengChargeAuth *a, uint64_t now, uint8_t out[SH
+         }
+         return 32;
+     case ChargeVdmState:
+-        return scalar(a, out, Get, VdmState, 0);
++        return scalar(a, out, Get, p->vdm_state, 0);
+     case ChargeVdmDigest:
+-        return request(a, out, Get, 0x11, 32);
++        return request(a, out, Get, p->vdm_digest, 32);
+     case ChargeAdapterId:
+-        return scalar(a, out, Get, 0x16, 0);
++        return scalar(a, out, Get, p->adapter_id, 0);
+     case ChargeVerified:
+-        return scalar(a, out, Set, 0x12, a->adapter_verified);
++        return scalar(a, out, Set, p->verified, a->adapter_verified);
+     case ChargeReverse:
+-        request(a, out, Set, 0x14, 32); vdm_words(out + 16, a->expected + 16); return 32;
++        request(a, out, Set, p->reverse, 32); vdm_words(out + 16, a->expected + 16); return 32;
+     case ChargeCompensation:
+-        return scalar(a, out, Set, 0x13, a->adapter_verified);
++        return scalar(a, out, Set, p->compensation, a->adapter_verified);
+     case ChargePdMark:
+-        return scalar(a, out, Set, PdVerified, a->adapter_verified);
++        return scalar(a, out, Set, p->pd_verified, a->adapter_verified);
+     case ChargeDiagnostics:
+         if (a->diagnostic_cursor < ChargeDiagnosticCount)
+-            return scalar(a, out, Get, diagnostic_properties[a->diagnostic_cursor], 0);
++            return scalar(a, out, Get, p->diag[a->diagnostic_cursor], 0);
+         a->state = a->result ? ChargeFailed : ChargeDone;
+         a->due_ms = now + 30000;
+         return 0;
+@@ -336,7 +374,7 @@ int sheng_charge_auth_receive(ShengChargeAuth *a, const uint8_t *data, uint32_t
+         }
+         break;
+     case ChargeAdapterCheck:
+-        if (a->property == 0x19) {
++        if (a->property == fw_props(a)->pdo2) {
+             if (!value && a->tries < 5) {
+                 a->tries++; a->retries++; a->due_ms = now + Pdo2SvidRetryMs;
+                 break;
+@@ -435,7 +473,7 @@ void sheng_charge_auth_timeout(ShengChargeAuth *a, uint64_t now) {
+     failure(a, -60, now);
+ }
+ uint32_t sheng_charge_auth_wait_ms(const ShengChargeAuth *a, uint64_t now) {
+-    if (!a->enabled || !a->online || a->pending || a->state == ChargeIdle) return 0;
++    if (!a->enabled || a->fw_writes_blocked || !a->online || a->pending || a->state == ChargeIdle) return 0;
+     if (a->state == ChargeDone || a->state == ChargeFailed) {
+         uint64_t next = 0;
+         if (a->fg1_failed && !(a->gauge_verified & 1u) && !a->fg1_late_done && a->fg1_late_due_ms != 0)
+diff --git a/package/ShengChargeAuth.h b/package/ShengChargeAuth.h
+index 4693b1b..0982b79 100644
+--- a/package/ShengChargeAuth.h
++++ b/package/ShengChargeAuth.h
+@@ -7,6 +7,12 @@
+  * SharkyWoA/QcomAudio qcom_battmgr_mipps.c (8531b88) and xiaomi-mipps-auth.
+  * The firmware owns PD/PPS contracts, charge pumps, current limits and thermal regulation. */
+ #define SHENG_CHARGE_REQUEST_BYTES 52u
++enum {
++    ShengChargeFwOs4024 = 0,
++    ShengChargeFwOs4040 = 1,
++    ShengChargeFwOs1 = 2,
++    ShengChargeFwCount = 3
++};
+ enum {
+     ChargeIdle, ChargeGaugeCheck, ChargeGaugeChallenge, ChargeGaugeDigest, ChargeGaugeMark,
+     ChargeAdapterCheck, ChargeHostRole, ChargeVdmWrite, ChargeVdmState, ChargeVdmDigest,
+@@ -32,14 +38,18 @@ typedef struct {
+     uint32_t gauge_verified, adapter_verified, diagnostic_valid;
+     int32_t diagnostic[ChargeDiagnosticCount];
+     int32_t result, last_result, host_ready;
+-    uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled;
+-    uint8_t mipps_attempts, id_tries, fg1_late_done, fg1_failed, pdo2_reprobes;
+-    uint8_t host_role_sent;
++    uint8_t online, enabled, slave, tries, seed_index, vdm_command, diagnostic_cursor, diagnostic_due, cancelled, host_role_sent;
++    uint8_t mipps_attempts, id_tries, fg1_late_done, fg1_failed, pdo2_reprobes, fw_variant, fw_writes_blocked;
+     uint64_t fg1_late_due_ms, pdo2_reprobe_due_ms;
+     uint8_t challenge[32], expected[32];
+ } ShengChargeAuth;
+ 
+ void sheng_charge_auth_init(ShengChargeAuth *, const ShengChargeCrypto *);
++/* Select firmware property table (0=OS4.0.24 default, 1=OS4.0.4.0, 2=OS1.0.1.0); preserved across reconnect.
++ * Precondition: call only when !a->pending (ignored if a request is in flight). */
++void sheng_charge_auth_set_fw_variant(ShengChargeAuth *, uint8_t variant);
++/* Gate OP_BOARD_SET / auth transactions on confirmed firmware variant (default allowed=1; preserved across reconnect). */
++void sheng_charge_auth_set_fw_writes_allowed(ShengChargeAuth *, int allowed);
+ /* Retire an attachment. An outstanding exchange keeps its queue slot until its
+  * reply or timeout, so the reply cannot advance a replacement attachment. */
+ void sheng_charge_auth_reconnect(ShengChargeAuth *, uint64_t now_ms);
+diff --git a/package/tests/battmgr_host.c b/package/tests/battmgr_host.c
+index 52b8c2b..15b596f 100644
+--- a/package/tests/battmgr_host.c
++++ b/package/tests/battmgr_host.c
+@@ -19,7 +19,7 @@ static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v
+ /* The scripted firmware: battery and USB property tables; a property marked failing answers with result 1. */
+ static int32_t battery[24], usb[8], board[256];
+ static uint32_t usb_set[8], usb_set_count, usb_set_result;
+-static uint32_t keyboard_set_count, keyboard_set_value, keyboard_set_result;
++static uint32_t keyboard_set_count, keyboard_set_value, keyboard_set_result, keyboard_set_prop;
+ static uint32_t smart_chg_set_count, smart_chg_set_value, smart_chg_set_result;
+ static int smart_chg_nav_ok = 1, smart_chg_global_ok = 1;
+ static int smart_chg_mode_disable_clears = 1, smart_chg_zero_clears = 1;
+@@ -42,7 +42,10 @@ static uint32_t answer(const uint8_t *request, uint8_t *out)
+         CHECK(property < 256);
+         put32(out + 16, (uint32_t)board[property]); put32(out + 20, !board_answers);
+     } else if (opcode == SHENG_BATTMGR_OP_BOARD_SET) {
+-        if (property == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
++        if (property == SHENG_BATTMGR_KEYBOARD_PLUGIN ||
++            property == SHENG_BATTMGR_KEYBOARD_PLUGIN_OS4040 ||
++            property == SHENG_BATTMGR_KEYBOARD_PLUGIN_OS1) {
++            keyboard_set_prop = property;
+             keyboard_set_value = le32(request + 20);
+             keyboard_set_count++;
+             put32(out + 16, keyboard_set_value); put32(out + 20, keyboard_set_result);
+@@ -826,6 +829,346 @@ int main(void)
+         board_answers = 0;
+     }
+ 
++    /* Issue #259 multi-firmware variant matrix: OS4.0.24 (default), OS4.0.4.0, OS1.0.1.0.
++     * Verifies per-variant property tables (NO blind global +1, thermal limits untouched),
++     * 10-property valid_mask classifier (including cold negative temp, degraded 1950 mAh cell,
++     * uAh readings, 0% flat battery, timeout/error guards, bounded retry), and UnknownFallback write refusal. */
++    {
++        enum { P86 = 0, P87 = 1, P8A = 2, P8B = 3, P9D = 4, P9E = 5, P9F = 6, PA6 = 7, PA7 = 8, PA8 = 9 };
++        const uint16_t ALL10 = (uint16_t)((1u << SHENG_BATTMGR_FW_PROBE_COUNT) - 1u);
++
++        /* 1. Pure read-only classifier across all 3 physical firmware captures and adversarial counterexamples */
++        const int32_t v_os4024[10] = {0, 0, 3900, 4850, 0, 0, 0, 3850, 4850, 290};
++        const int32_t v_os4040[10] = {0, 0, 3900, 4850, 0, 0, 0, 1, 3850, 4850};
++        const int32_t v_os1[10]    = {3900, 4850, 120, 1, 1, 3850, 4850, 290, 295, 0};
++        CHECK(sheng_battmgr_detect_fw_variant(v_os4024, ALL10) == ShengBattFwOs4024);
++        CHECK(sheng_battmgr_detect_fw_variant(v_os4040, ALL10) == ShengBattFwOs4040);
++        CHECK(sheng_battmgr_detect_fw_variant(v_os1,    ALL10) == ShengBattFwOs1);
++
++        /* Cold/sub-zero FG2 temperature (-5.0 C -> -50, -0.1 C -> -1) on OS4.0.24 MUST still classify as OS4.0.24 */
++        const int32_t v_cold[10]   = {0, 0, 3900, 4850, 0, 0, 0, 3850, 4850, -50};
++        const int32_t v_m1[10]     = {0, 0, 3900, 4850, 0, 0, 0, 3850, 4850, -1};
++        CHECK(sheng_battmgr_detect_fw_variant(v_cold, ALL10) == ShengBattFwOs4024);
++        CHECK(sheng_battmgr_detect_fw_variant(v_m1,   ALL10) == ShengBattFwOs4024);
++
++        /* Timed-out/failed 0xa8 (bit PA8 clear in valid_mask) MUST NOT misclassify OS4.0.4.0 as OS4.0.24 */
++        const int32_t v_pa8_to[10] = {0, 0, 3900, 4850, 0, 0, 0, 1, 3500, 0};
++        CHECK(sheng_battmgr_detect_fw_variant(v_pa8_to, (uint16_t)(ALL10 & ~(1u << PA8))) == -1);
++        /* Timed-out 0x8b MUST NOT misclassify as OS1 */
++        CHECK(sheng_battmgr_detect_fw_variant(v_os1, (uint16_t)(ALL10 & ~(1u << P8B))) == -1);
++
++        /* Degraded cell (FCC=1950 mAh) on OS4.0.4.0 with voltage-like 0x86/0x87 MUST classify as OS4.0.4.0 (NOT OS1!) */
++        const int32_t v_deg[10]    = {3800, 4200, 1500, 1950, 0, 0, 0, 1, 1500, 1950};
++        CHECK(sheng_battmgr_detect_fw_variant(v_deg, ALL10) == ShengBattFwOs4040);
++        /* Severely degraded (<1000 mAh) OS4 unit with voltage-like 0x86/0x87 and no OS1 FG2 MUST return -1 (NOT OS1!) */
++        const int32_t v_sdeg[10]   = {3800, 4200, 500, 900, 0, 0, 0, 1, 500, 900};
++        CHECK(sheng_battmgr_detect_fw_variant(v_sdeg, ALL10) == -1);
++        /* Missing OS1 FG2 (0x9d/0x9e/0x9f zero) MUST NOT match OS1 even if 0x86/0x87 look plausible */
++        const int32_t v_no_os1_fg2[10] = {3800, 4850, 10, 0, 0, 0, 0, 0, 0, 0};
++        CHECK(sheng_battmgr_detect_fw_variant(v_no_os1_fg2, ALL10) == -1);
++
++        /* uAh fuel-gauge readings (e.g. 3100000/4600000) and 0% flat battery (rm=0) both classify cleanly */
++        const int32_t v_uah[10]    = {0, 0, 3100000, 4600000, 0, 0, 0, 1, 3139000, 4487000};
++        const int32_t v_flat24[10] = {0, 0, 0, 4500, 0, 0, 0, 0, 4500, 280};
++        const int32_t v_flat40[10] = {0, 0, 0, 4500, 0, 0, 0, 1, 0, 4500};
++        const int32_t v_flat1[10]  = {0, 4500, 50, 0, 1, 0, 4500, 280, 280, 0};
++        CHECK(sheng_battmgr_detect_fw_variant(v_uah,    ALL10) == ShengBattFwOs4040);
++        CHECK(sheng_battmgr_detect_fw_variant(v_flat24, ALL10) == ShengBattFwOs4024);
++        CHECK(sheng_battmgr_detect_fw_variant(v_flat40, ALL10) == ShengBattFwOs4040);
++        CHECK(sheng_battmgr_detect_fw_variant(v_flat1,  ALL10) == ShengBattFwOs1);
++
++        /* Zeroed / empty / NULL / ambiguous inputs return -1 */
++        const int32_t v_zero[10] = {0};
++        CHECK(sheng_battmgr_detect_fw_variant(v_zero, ALL10) == -1);
++        CHECK(sheng_battmgr_detect_fw_variant(v_os4040, 0u) == -1);
++        CHECK(sheng_battmgr_detect_fw_variant(NULL, ALL10) == -1);
++        /* Out-of-range variant clamps cleanly to ShengBattFwOs4024 */
++        sheng_battmgr_init(&b);
++        sheng_battmgr_set_fw_variant(&b, 99u);
++        CHECK(b.fw_variant == ShengBattFwOs4024 && b.fw_state == ShengBattFwStatePinned && sheng_battmgr_fw_writes_allowed(&b));
++
++        /* 1b. Runtime 10-step read-only BOARD_GET probe runs BEFORE any BOARD_SET writes */
++        board_answers = 1;
++        /* Case A: OS4.0.4.0 auto-detected at runtime (with mid-probe OP_NOTIFICATION!) -> keyboard write goes to 0xe5 */
++        memset(board, 0, sizeof board);
++        board[0x8a] = 3500; board[0x8b] = 5000; board[0xa6] = 1; board[0xa7] = 3500; board[0xa8] = 5000;
++        sheng_battmgr_init(&b);
++        sheng_battmgr_enable_fw_probe(&b);
++        CHECK(!sheng_battmgr_fw_writes_allowed(&b));
++        sheng_battmgr_keyboard(&b, 1);
++        keyboard_set_count = 0; keyboard_set_prop = 0; smart_chg_set_count = 0;
++        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
++            CHECK(sheng_battmgr_fw_probing(&b) && !sheng_battmgr_fw_writes_allowed(&b));
++            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
++            CHECK(sheng_battmgr_busy(&b) && keyboard_set_count == 0 && smart_chg_set_count == 0);
++            if (step == 3) {
++                uint8_t notif[16] = {0};
++                put32(notif, SHENG_BATTMGR_OWNER); put32(notif + 4, SHENG_BATTMGR_TYPE_NOTIFY);
++                put32(notif + 8, SHENG_BATTMGR_OP_NOTIFICATION);
++                CHECK(sheng_battmgr_receive(&b, notif, 16) == BmNotified);
++                CHECK(b.fw_probe_in_flight == 1 && b.fw_probe_cursor == 3);
++            }
++            answer(request, reply);
++            CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        }
++        CHECK(!sheng_battmgr_fw_probing(&b) && sheng_battmgr_fw_writes_allowed(&b));
++        CHECK(b.fw_state == ShengBattFwStateDetected && b.fw_variant == ShengBattFwOs4040);
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET && le32(request + 16) == 0xe5u);
++        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xe5u);
++
++        /* Case B: OS1.0.1.0 auto-detected at runtime (with full FG1 0x86/0x87 + FG2 0x9d/0x9e/0x9f) -> kb=0xdc */
++        memset(board, 0, sizeof board);
++        board[0x86] = 4000; board[0x87] = 5000; board[0x8a] = 55; board[0x8b] = 0;
++        board[0x9d] = 1; board[0x9e] = 4000; board[0x9f] = 5000;
++        sheng_battmgr_init(&b);
++        sheng_battmgr_enable_fw_probe(&b);
++        sheng_battmgr_keyboard(&b, 1);
++        keyboard_set_count = 0; keyboard_set_prop = 0;
++        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
++            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
++            answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        }
++        CHECK(b.fw_state == ShengBattFwStateDetected && b.fw_variant == ShengBattFwOs1 && sheng_battmgr_fw_writes_allowed(&b));
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET && le32(request + 16) == 0xdcu);
++        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xdcu);
++
++        /* Case C1: Unknown firmware (all 10 probes cleanly answer 0, no error) -> UnknownFallback:
++         * refuses BOTH keyboard AND SMART_CHG (0x70) BOARD_SET writes, falls back to BmCapacity, does NOT spam retries */
++        memset(board, 0, sizeof board);
++        battery[0] = 1; battery[2] = 1; battery[4] = 9000;
++        usb[0] = 1; usb[6] = 6; usb[7] = 6;
++        sheng_battmgr_init(&b);
++        sheng_battmgr_enable_fw_probe(&b);
++        sheng_battmgr_keyboard(&b, 1);
++        sheng_battmgr_set_charge_limit(&b, 80);
++        keyboard_set_count = 0; smart_chg_set_count = 0;
++        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
++            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
++            answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        }
++        CHECK(!sheng_battmgr_fw_probing(&b) && !sheng_battmgr_fw_writes_allowed(&b));
++        CHECK(b.fw_state == ShengBattFwStateUnknownFallback && b.fw_variant == ShengBattFwOs4024 && !b.fw_probe_had_error);
++        sheng_battmgr_refresh(&b, 0);
++        CHECK(!sheng_battmgr_fw_probing(&b) && b.fw_probe_retries == 0); /* no retry when firmware cleanly answered 0 */
++        run_cycle(&b);
++        sheng_battmgr_refresh(&b, 0);
++        run_cycle(&b);
++        CHECK(keyboard_set_count == 0 && smart_chg_set_count == 0); /* ZERO blind BOARD_SET (kb or 0x70) on unknown fw */
++        sheng_battmgr_snapshot(&b, &s);
++        CHECK(s.percent == 90);
++
++        /* Case C2: Transient boot timeout on probe 0xa8 on a REAL OS4.0.4.0 board -> UnknownFallback:
++         * - MUST NOT trust OS4.0.24 gauges (0x8a/0x8b/0xa6/0xa7 = 3500/5000/1/3500 would give wrong 41%!)
++         * - MUST NOT trust unverified BmRealType (0x07=6 forcing SDP->PD in snapshot, or 0x07=1 forcing OP_USB_SET on DCP)
++         * - MUST emit ZERO keyboard/0x70 writes during fallback cycle
++         * - On retry #1 -> Detected (OS4.0.4.0), MUST clear stale OS4.0.24-indexed board valid bits immediately
++         *   (before run_cycle) and force slow_due=1 so BmSlaveAuthentic is re-read from 0xa6 even on slow=0 refresh! */
++        memset(board, 0, sizeof board);
++        battery[0] = 1; battery[2] = 1; battery[4] = 7000; battery[18] = 9800000;
++        usb[0] = 1; usb[6] = 1; usb[7] = 0; usb[1] = 5000000; usb[4] = 2000000; usb[5] = 500000;
++        board[0x07] = 6; /* would falsely override SDP->PD if snapshot trusted BmRealType in UnknownFallback */
++        board[0x8a] = 3500; board[0x8b] = 5000; board[0xa5] = 0;
++        board[0xa6] = 1; board[0xa7] = 3500; board[0xa8] = 5000;
++        board[0x18] = 1; board[0x33] = 120;
++        sheng_battmgr_init(&b);
++        sheng_battmgr_enable_fw_probe(&b);
++        sheng_battmgr_keyboard(&b, 1);
++        sheng_battmgr_set_charge_limit(&b, 80);
++        keyboard_set_count = 0; smart_chg_set_count = 0; usb_set_count = 0;
++        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
++            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
++            if (step == PA8) {
++                sheng_battmgr_timeout(&b); /* transient timeout on 0xa8 */
++            } else {
++                answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++            }
++        }
++        CHECK(b.fw_state == ShengBattFwStateUnknownFallback && b.fw_probe_had_error == 1 && !sheng_battmgr_fw_writes_allowed(&b));
++        /* Complete the queued slow=1 refresh cycle while still in UnknownFallback (caches stale OS4.0.24 0xa5=0, 0xa6=1, 0xa7=3500) */
++        run_cycle(&b);
++        CHECK(keyboard_set_count == 0 && smart_chg_set_count == 0);
++        sheng_battmgr_snapshot(&b, &s);
++        CHECK(s.percent == 70 && s.adapter_watts == 10 && s.adapter_family == 0xe0004000u); /* SDP, NOT forced PD, NOT 41%, NOT 120W */
++        /* Verify check_limit() ALSO ignores unverified BmRealType (0x07=1) on DCP (usb[7]=2) in UnknownFallback */
++        usb[6] = 2; usb[7] = 2; usb[5] = 500000; board[0x07] = 1;
++        usb_set_count = 0;
++        sheng_battmgr_init(&b);
++        sheng_battmgr_enable_fw_probe(&b);
++        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
++            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
++            sheng_battmgr_timeout(&b);
++        }
++        sheng_battmgr_refresh(&b, 1); /* note: retries=1 starts probing again; complete probe with timeout so UnknownFallback runs cycle */
++        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
++            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
++            sheng_battmgr_timeout(&b);
++        }
++        run_cycle(&b);
++        CHECK(b.limit_due == 0 && sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0); /* check_limit MUST NOT issue OP_USB_SET(5) from unverified BmRealType=1 on DCP */
++
++        /* Now verify UnknownFallback -> Detected retry clears stale OS4.0.24 board bits & refreshes slow BmSlaveAuthentic */
++        usb[6] = 6; usb[7] = 6; board[0x07] = 6;
++        sheng_battmgr_init(&b);
++        sheng_battmgr_enable_fw_probe(&b);
++        sheng_battmgr_keyboard(&b, 1);
++        keyboard_set_count = 0; keyboard_set_prop = 0;
++        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
++            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
++            if (step == PA8) sheng_battmgr_timeout(&b);
++            else { answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer); }
++        }
++        run_cycle(&b); /* slow=1 cycle caches OS4.0.24 BmFull, BmSlaveAuthentic(0xa5=0), BmGauge2(0xa6=1,0xa7=3500) */
++        CHECK(((b.valid >> BmFull) & 1u) && ((b.valid >> BmSlaveAuthentic) & 1u) && b.value[BmSlaveAuthentic] == 0);
++        /* Next slow=0 idle refresh triggers bounded retry #1 */
++        sheng_battmgr_refresh(&b, 0);
++        CHECK(sheng_battmgr_fw_probing(&b) && b.fw_probe_retries == 1);
++        for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
++            CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
++            answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        }
++        CHECK(b.fw_state == ShengBattFwStateDetected && b.fw_variant == ShengBattFwOs4040 && sheng_battmgr_fw_writes_allowed(&b));
++        CHECK(sheng_battmgr_smart_chg_allowed(&b));
++        /* Immediately after retry #1 finishes probing (BEFORE run_cycle), stale OS4.0.24 board bits MUST be cleared! */
++        CHECK(!((b.valid >> BmGauge2Remaining) & 1u) && !((b.valid >> BmGauge2Full) & 1u) && !((b.valid >> BmSlaveAuthentic) & 1u));
++        sheng_battmgr_snapshot(&b, &s);
++        CHECK(s.percent == 70); /* clean BmCapacity=70% before new cycle completes, NOT stale 41%! */
++        /* Keyboard write goes to 0xe5, and the already-queued slow=0 cycle MUST refresh BmSlaveAuthentic from 0xa6=1 */
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_SET && le32(request + 16) == 0xe5u);
++        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xe5u);
++        run_cycle(&b);
++        CHECK(((b.valid >> BmSlaveAuthentic) & 1u) && b.value[BmSlaveAuthentic] == 1);
++        sheng_battmgr_snapshot(&b, &s);
++        CHECK(s.percent == 70 && s.raw_mah == 7000 && s.adapter_watts == 120);
++
++        /* Case C3: Non-zero BOARD_GET error reply (result=1) during probe sets fw_probe_had_error and blocks writes;
++         * bounded retry stops after SHENG_BATTMGR_FW_PROBE_MAX_RETRIES (driven naturally via run_cycle). */
++        board_answers = 0; /* all BOARD_GET return result=1 */
++        sheng_battmgr_init(&b);
++        sheng_battmgr_enable_fw_probe(&b);
++        sheng_battmgr_keyboard(&b, 1);
++        keyboard_set_count = 0; smart_chg_set_count = 0;
++        for (unsigned pass = 0; pass <= SHENG_BATTMGR_FW_PROBE_MAX_RETRIES; ++pass) {
++            for (unsigned step = 0; step < SHENG_BATTMGR_FW_PROBE_COUNT; ++step) {
++                CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_BOARD_GET);
++                answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++            }
++            CHECK(b.fw_state == ShengBattFwStateUnknownFallback && b.fw_probe_had_error == 1 && !sheng_battmgr_fw_writes_allowed(&b));
++            run_cycle(&b);
++            sheng_battmgr_refresh(&b, 0);
++        }
++        CHECK(!sheng_battmgr_fw_probing(&b) && b.fw_probe_retries == SHENG_BATTMGR_FW_PROBE_MAX_RETRIES);
++        CHECK(keyboard_set_count == 0 && smart_chg_set_count == 0);
++
++        /* 2. Exact property ID assertions (OS4.0.4.0 shifts ONLY FG2/SlaveAuth/keyboard; NOT 0x18/0x2a/0x33/0x8a/0x8b) */
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4024, BmGauge1Remaining) == 0x8au);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4024, BmGauge2Remaining) == 0xa6u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4024, BmSlaveAuthentic) == 0xa5u);
++        CHECK(sheng_battmgr_keyboard_prop(ShengBattFwOs4024) == 0xe4u);
++
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmGauge1Remaining) == 0x8au);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmGauge1Full) == 0x8bu);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmSlaveAuthentic) == 0xa6u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmGauge2Remaining) == 0xa7u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmGauge2Full) == 0xa8u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmPdVerified) == 0x18u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmInputSuspend) == 0x2au);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmPowerMax) == 0x33u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmRealType) == 0x07u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs4040, BmSmartChg) == 0x70u);
++        CHECK(sheng_battmgr_keyboard_prop(ShengBattFwOs4040) == 0xe5u);
++
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmGauge1Remaining) == 0x86u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmGauge1Full) == 0x87u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmSlaveAuthentic) == 0x9du);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmGauge2Remaining) == 0x9eu);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmGauge2Full) == 0x9fu);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmPdVerified) == 0x14u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmInputSuspend) == 0x26u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmPowerMax) == 0x2du);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmRealType) == 0x07u);
++        CHECK(sheng_battmgr_field_prop(ShengBattFwOs1, BmSmartChg) == 0x70u);
++        CHECK(sheng_battmgr_keyboard_prop(ShengBattFwOs1) == 0xdcu);
++
++        /* 3. End-to-end refresh + keyboard write + 0% flat battery + zero-full guard + thermal preservation */
++        board_answers = 1;
++        memset(board, 0, sizeof board);
++        battery[0] = 1; battery[2] = 1; battery[4] = 6300; battery[11] = 15;
++        usb[0] = 1; usb[6] = 6; usb[7] = 6;
++
++        /* OS4.0.4.0: FG1 at 0x8a/0x8b, SlaveAuth=1 at 0xa6, FG2 at 0xa7/0xa8, PowerMax=120 at 0x33, kb=0xe5 */
++        board[0x03] = 1; board[0x18] = 1; board[0x33] = 120;
++        board[0x8a] = 3500; board[0x8b] = 5000;
++        board[0xa6] = 1; board[0xa7] = 3500; board[0xa8] = 5000;
++        sheng_battmgr_init(&b);
++        sheng_battmgr_set_fw_variant(&b, ShengBattFwOs4040);
++        keyboard_set_count = 0; keyboard_set_prop = 0;
++        sheng_battmgr_keyboard(&b, 1);
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == 0xe5u);
++        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xe5u);
++        sheng_battmgr_refresh(&b, 1);
++        run_cycle(&b);
++        sheng_battmgr_snapshot(&b, &s);
++        CHECK(s.percent == 70 && s.raw_mah == 7000 && b.value[BmGauge1Full] == 5000 && b.value[BmGauge2Full] == 5000);
++        CHECK(b.value[BmSlaveAuthentic] == 1 && b.value[BmPdVerified] == 1 && s.adapter_watts == 120);
++        CHECK(sheng_battmgr_thermal_level_max(&b) == SHENG_BATTMGR_THERMAL_MAX_DEFAULT);
++
++        /* Genuine 0% flat battery (rm=0, fcc=5000 on both cells) MUST report 0% and raw_mah=0 (not discard valid gauges!) */
++        board[0x8a] = 0; board[0x8b] = 5000; board[0xa7] = 0; board[0xa8] = 5000;
++        battery[4] = 500; /* 5% stale BmCapacity should be overridden by valid 0/10000 gauges */
++        sheng_battmgr_refresh(&b, 0);
++        run_cycle(&b);
++        sheng_battmgr_snapshot(&b, &s);
++        CHECK(s.percent == 0 && s.raw_mah == 0 && s.charge_known && !s.fully_charged);
++
++        /* Zero-full broken gauge (PR #198 regression guard: fcc=0) MUST fall back to BmCapacity (63%), NOT false 100% */
++        board[0x8a] = 42; board[0x8b] = 0; board[0xa7] = 23; board[0xa8] = 26;
++        battery[4] = 6300;
++        sheng_battmgr_refresh(&b, 0);
++        run_cycle(&b);
++        sheng_battmgr_snapshot(&b, &s);
++        CHECK(s.percent == 63 && s.charge_known && !s.fully_charged);
++
++        /* OS1.0.1.0: FG1 at 0x86/0x87, SlaveAuth=1 at 0x9d, FG2 at 0x9e/0x9f, PdVerified=1 at 0x14, PowerMax=67 at 0x2d, kb=0xdc.
++         * SMART_CHG (0x70) is unverified on OS1.0.1.0 so OP_BOARD_SET 0x70 MUST remain disabled even when charge_limit_pct=80. */
++        memset(board, 0, sizeof board);
++        battery[0] = 1; battery[2] = 1; battery[4] = 9000; battery[11] = 15;
++        board[0x03] = 1; board[0x14] = 1; board[0x26] = 1; board[0x2d] = 67;
++        board[0x86] = 4500; board[0x87] = 5000;
++        board[0x9d] = 1; board[0x9e] = 4500; board[0x9f] = 5000;
++        sheng_battmgr_init(&b);
++        sheng_battmgr_set_fw_variant(&b, ShengBattFwOs1);
++        CHECK(sheng_battmgr_fw_writes_allowed(&b) && !sheng_battmgr_smart_chg_allowed(&b));
++        keyboard_set_count = 0; keyboard_set_prop = 0; smart_chg_set_count = 0;
++        sheng_battmgr_keyboard(&b, 1);
++        sheng_battmgr_set_charge_limit(&b, 80);
++        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == 0xdcu);
++        answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
++        CHECK(keyboard_set_count == 1 && keyboard_set_prop == 0xdcu);
++        sheng_battmgr_refresh(&b, 1);
++        run_cycle(&b);
++        sheng_battmgr_refresh(&b, 0);
++        run_cycle(&b);
++        CHECK(smart_chg_set_count == 0); /* NEVER blindly write unverified 0x70 on OS1.0.1.0 */
++        sheng_battmgr_snapshot(&b, &s);
++        CHECK(s.percent == 90 && s.raw_mah == 9000 && b.value[BmGauge1Full] == 5000 && b.value[BmGauge2Full] == 5000);
++        CHECK(b.value[BmSlaveAuthentic] == 1 && b.value[BmPdVerified] == 1 && b.value[BmInputSuspend] == 1 && s.adapter_watts == 67);
++        CHECK(sheng_battmgr_thermal_level_max(&b) == SHENG_BATTMGR_THERMAL_MAX_DEFAULT);
++
++        /* uAh low-SoC (~1%) raw_mah scaling uses full > 100000 (not remaining > 100000): 90000 uAh -> 90 mAh */
++        board[0x86] = 45000; board[0x87] = 4500000; board[0x9e] = 45000; board[0x9f] = 4500000;
++        sheng_battmgr_refresh(&b, 0);
++        run_cycle(&b);
++        sheng_battmgr_snapshot(&b, &s);
++        CHECK(s.percent == 1 && s.raw_mah == 90);
++
++        memset(board, 0, sizeof board);
++        board_answers = 0;
++    }
++
+     printf("PASS battery manager: %u checks\n", checks);
+     return 0;
+ }
+diff --git a/package/tests/charge_auth_host.c b/package/tests/charge_auth_host.c
+index c181999..8952abc 100644
+--- a/package/tests/charge_auth_host.c
++++ b/package/tests/charge_auth_host.c
+@@ -1,6 +1,12 @@
+ /* SPDX-License-Identifier: BSD-2-Clause-Patent */
+ /* Exercise the GLINK byte order against an independent HMAC implementation. */
+ #include "../ShengChargeAuth.h"
++#include "../ShengBattmgr.h"
++_Static_assert((int)ShengBattFwOs4024 == (int)ShengChargeFwOs4024 &&
++               (int)ShengBattFwOs4040 == (int)ShengChargeFwOs4040 &&
++               (int)ShengBattFwOs1 == (int)ShengChargeFwOs1 &&
++               (int)ShengBattFwCount == (int)ShengChargeFwCount,
++               "ShengBattmgr and ShengChargeAuth firmware variant enums diverged");
+ #include <CommonCrypto/CommonHMAC.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -452,11 +458,165 @@ static void sharkywoa_parity(void) {
+         require(a.fg1_late_done && (a.gauge_verified & 3u) == 3u, "Late FG1 retry did not verify FG1");
+     }
+ }
++static void run_variant_mipps(uint8_t variant, uint8_t slave_prop, uint8_t pd_prop, uint8_t fastchg_prop,
++                              uint8_t pdo2_prop, uint8_t svid_prop, uint8_t vdm_base, uint8_t vdm_state_prop,
++                              uint8_t vdm_digest_prop, uint8_t id_prop, uint8_t verified_prop,
++                              uint8_t comp_prop, uint8_t reverse_prop, const uint8_t exp_diag[ChargeDiagnosticCount]) {
++    const ShengChargeCrypto crypto = {random_bytes, hmac};
++    ShengChargeAuth a;
++    uint8_t request[52], reply[52];
++    sheng_charge_auth_init(&a, &crypto);
++    sheng_charge_auth_set_fw_variant(&a, variant);
++    sheng_charge_auth_reconnect(&a, 20);
++    require(a.fw_variant == variant, "reconnect did not preserve fw_variant");
++    sheng_charge_auth_observe(&a, 1, 6, 20);
++
++    uint64_t now = 20;
++    uint8_t gauge_chal[2][32] = {{0}};
++    uint8_t adapter_chal[16] = {0};
++    uint32_t vdm = 0, slave_marked = 0, seen_pd_get = 0, seen_pdo2 = 0, seen_svid = 0, seen_vdm_writes = 0;
++    uint32_t seen_digest = 0, seen_id = 0, seen_verified_set = 0, seen_reverse_set = 0, seen_comp_set = 0, seen_pd_set = 0;
++    uint32_t diag_seen = 0;
++    uint8_t diag_order[ChargeDiagnosticCount] = {0};
++
++    for (unsigned step = 0; step < 400 && a.state != ChargeDone && a.state != ChargeFailed; ++step) {
++        if (a.state == ChargeHostRole) a.host_ready = 1;
++        if (now < a.due_ms) now = a.due_ms;
++        unsigned n = sheng_charge_auth_next(&a, now, request);
++        if (!n) { now++; continue; }
++        const uint32_t op = word(request + 8), prop = word(request + (n == 24 ? 16 : 12));
++        memset(reply, 0, sizeof reply); store(reply, 32778); store(reply + 4, 1); store(reply + 8, op); store(reply + 12, prop);
++        unsigned rn = 24;
++        if (a.state == ChargeDiagnostics && op == 0x50) {
++            require(diag_seen < ChargeDiagnosticCount, "too many diagnostic reads");
++            diag_order[diag_seen++] = (uint8_t)prop;
++            store(reply + 16, 0x100u + diag_seen);
++        } else if (op == 0x51) {
++            if (prop == 1) {
++                memcpy(gauge_chal[request[48]], request + 16, 32);
++            } else if (prop == slave_prop) {
++                require(word(request + 20) == 1, "slave mark must write 1");
++                slave_marked = 1;
++            } else if (prop >= (uint32_t)(vdm_base + 1) && prop <= (uint32_t)(vdm_base + 5)) {
++                vdm = prop - vdm_base;
++                seen_vdm_writes |= 1u << (vdm - 1);
++                if (prop == (uint32_t)(vdm_base + 5))
++                    for (unsigned i = 0; i < 16; ++i) adapter_chal[i] = request[16 + (i & ~3u) + 3 - (i & 3u)];
++            } else if (prop == verified_prop) {
++                require(word(request + 20) == 1, "verified write must be 1");
++                seen_verified_set = 1;
++            } else if (prop == reverse_prop) {
++                vdm = 8;
++                seen_reverse_set = 1;
++            } else if (prop == comp_prop) {
++                require(word(request + 20) == 1, "compensation write must be 1");
++                seen_comp_set = 1;
++            } else if (prop == pd_prop) {
++                require(word(request + 20) == 1, "pd_verified mark must be 1");
++                seen_pd_set = 1;
++            } else if (prop != 3) {
++                require(0, "unexpected OP_BOARD_SET property ID for firmware variant");
++            }
++        } else if (op == 0x50) {
++            if (prop == 1) {
++                hmac(gauge_key, 32, gauge_chal[request[48]], 32, reply + 16);
++                rn = 48;
++            } else if (prop == 3) store(reply + 16, 1); /* FG1 already authed; force FG2 challenge+mark on slave_prop! */
++            else if (prop == slave_prop) store(reply + 16, slave_marked);
++            else if (prop == pd_prop) { seen_pd_get = 1; store(reply + 16, 0); }
++            else if (prop == fastchg_prop) store(reply + 16, 0);
++            else if (prop == pdo2_prop) { seen_pdo2 = 1; store(reply + 16, 0x2d12c); }
++            else if (prop == svid_prop) { seen_svid = 1; store(reply + 16, 0x2717); }
++            else if (prop == vdm_state_prop) store(reply + 16, vdm);
++            else if (prop == vdm_digest_prop) {
++                seen_digest = 1;
++                uint8_t message[20], digest[32];
++                memcpy(message, adapter_chal, 16); memcpy(message + 16, "\x12\x34\x56\x78", 4);
++                hmac(adapter_key, 32, message, 20, digest);
++                for (unsigned i = 0; i < 16; ++i) reply[16 + i] = digest[(i & ~3u) + 3 - (i & 3u)];
++                rn = 32;
++            } else if (prop == id_prop) { seen_id = 1; store(reply + 16, 0x12345678); }
++            else require(0, "unexpected OP_BOARD_GET property ID for firmware variant");
++        }
++        sheng_charge_auth_receive(&a, reply, rn, now);
++    }
++    require(a.state == ChargeDone && a.adapter_verified == 1 && (a.gauge_verified & 3u) == 3u, "variant MiPPS flow did not complete");
++    require(slave_marked && seen_pd_get && seen_pdo2 && seen_svid && seen_vdm_writes == 0x1fu &&
++            seen_digest && seen_id && seen_verified_set && seen_reverse_set && seen_comp_set && seen_pd_set,
++            "variant MiPPS flow missed expected board properties");
++    require(diag_seen == ChargeDiagnosticCount && memcmp(diag_order, exp_diag, ChargeDiagnosticCount) == 0,
++            "variant diagnostic property table mismatch");
++}
++static void fw_variants(void) {
++    const ShengChargeCrypto crypto = {random_bytes, hmac};
++    ShengChargeAuth a;
++    uint8_t request[52], reply[52];
++
++    static const uint8_t diag_os4[ChargeDiagnosticCount] = {
++        0x17, 0x19, 0x16, 0x32, 0x33, 0x2b, 0x31, 0xe7, 0x1b, 0x1c, 0x1d, 0x1e, 0x20, 0x23, 0x8f, 0x0d, 0x0e, 0x0f
++    };
++    static const uint8_t diag_os1[ChargeDiagnosticCount] = {
++        0x13, 0x15, 0x12, 0x2c, 0x2d, 0x27, 0x2b, 0xe7, 0x17, 0x18, 0x19, 0x1a, 0x1c, 0x1f, 0x8b, 0x09, 0x0a, 0x0b
++    };
++
++    /* 1. Full end-to-end MiPPS + slave gauge challenge/mark + 18-prop diag check on OS4.0.4.0 */
++    run_variant_mipps(ShengChargeFwOs4040, 0xa6, 0x18, 0x2b, 0x19, 0x17, 0x0c, 0x1a, 0x11, 0x16, 0x12, 0x13, 0x14, diag_os4);
++    /* 2. Full end-to-end MiPPS + slave gauge challenge/mark + 18-prop diag check on OS1.0.1.0 */
++    run_variant_mipps(ShengChargeFwOs1, 0x9d, 0x14, 0x27, 0x15, 0x13, 0x08, 0x16, 0x0d, 0x12, 0x0e, 0x0f, 0x10, diag_os1);
++
++    /* 3. Verify ChargeCheckFastchg uses 0x2b on OS4.0.4.0 and 0x27 on OS1.0.1.0 when PdVerified == 1 */
++    for (unsigned v = 1; v <= 2; ++v) {
++        const uint8_t slave_p = v == 1 ? 0xa6 : 0x9d;
++        const uint8_t pd_p = v == 1 ? 0x18 : 0x14;
++        const uint8_t fast_p = v == 1 ? 0x2b : 0x27;
++        sheng_charge_auth_init(&a, &crypto);
++        sheng_charge_auth_set_fw_variant(&a, (uint8_t)v);
++        sheng_charge_auth_observe(&a, 1, 6, 10);
++        uint64_t now = 10;
++        const uint8_t props[4] = {3, slave_p, pd_p, fast_p};
++        for (unsigned i = 0; i < 4; ++i) {
++            if (now < a.due_ms) now = a.due_ms;
++            unsigned n = sheng_charge_auth_next(&a, now, request);
++            require(n == 24 && word(request + 8) == 0x50 && word(request + 16) == props[i], "fastchg check prop mismatch");
++            memset(reply, 0, sizeof reply); store(reply, 32778); store(reply + 4, 1); store(reply + 8, 0x50);
++            store(reply + 12, props[i]); store(reply + 16, 1);
++            sheng_charge_auth_receive(&a, reply, 24, now);
++        }
++        require(a.adapter_verified == 1 && a.state == ChargeDiagnostics, "already-verified fastchg skip failed");
++    }
++
++    /* 4. UnknownFallback write gate: fw_writes_allowed=0 emits ZERO requests, survives reconnect(), and clamps bad variant */
++    sheng_charge_auth_init(&a, &crypto);
++    sheng_charge_auth_set_fw_variant(&a, 99u);
++    require(a.fw_variant == 0, "out-of-range fw_variant did not clamp to 0");
++    sheng_charge_auth_set_fw_writes_allowed(&a, 0);
++    sheng_charge_auth_reconnect(&a, 50);
++    require(a.fw_writes_blocked == 1, "reconnect cleared fw_writes_blocked");
++    sheng_charge_auth_observe(&a, 1, 6, 50);
++    require(sheng_charge_auth_next(&a, 50, request) == 0 && a.writes == 0 && a.reads == 0,
++            "UnknownFallback emitted charge-auth request while fw_writes_allowed=0");
++    /* Also verify next() gate independently when already online and then fw_writes_allowed flips to 0 */
++    sheng_charge_auth_set_fw_writes_allowed(&a, 1);
++    sheng_charge_auth_observe(&a, 1, 6, 55);
++    require(a.online == 1, "expected auth session online");
++    sheng_charge_auth_set_fw_writes_allowed(&a, 0);
++    require(sheng_charge_auth_next(&a, 55, request) == 0 && sheng_charge_auth_wait_ms(&a, 55) == 0 &&
++            a.writes == 0 && a.reads == 0,
++            "sheng_charge_auth_next/wait_ms active when fw_writes_allowed flipped to 0 while online");
++    /* Mid-flight set_fw_variant guard: ignored while pending */
++    sheng_charge_auth_set_fw_writes_allowed(&a, 1);
++    sheng_charge_auth_set_fw_variant(&a, 1);
++    sheng_charge_auth_observe(&a, 1, 6, 60);
++    require(sheng_charge_auth_next(&a, 60, request) == 24 && a.pending == 1, "expected in-flight request");
++    sheng_charge_auth_set_fw_variant(&a, 2);
++    require(a.fw_variant == 1, "set_fw_variant mutated table while request was pending");
++}
+ int main(void) {
+     struct firmware authentic={.require_host_for_svid=1}, mismatch={.corrupt=1, .require_host_for_svid=1}, standard_pps={.non_xiaomi=1};
+     run(&authentic); run(&mismatch); run(&standard_pps);
+     reconnect();
+     delayed_svid_and_throttle();
+     sharkywoa_parity();
+-    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle and SharkyWoA 1:1 parity");
++    fw_variants();
++    puts("PASS charge authentication: Linux word order, HMAC, PPS, host-role-before-SVID, replacement sources, delayed retry, diagnostic throttle, SharkyWoA 1:1 parity and OS4.0.24/OS4.0.4.0/OS1 variants");
+ }
+diff --git a/scripts/check-battery-host.py b/scripts/check-battery-host.py
+index ea9cb65..31b9551 100755
+--- a/scripts/check-battery-host.py
++++ b/scripts/check-battery-host.py
+@@ -34,6 +34,11 @@ REQUIRED_BATTERY_TOKENS = (
+     'setExternalChargeCapable(s.external && !s.charge_inhibited)',
+     'BmSmartChg',
+     'bm.smart_chg_mode',
++    'batt-fw',
++    'sheng_battmgr_enable_fw_probe',
++    'sheng_battmgr_fw_writes_allowed',
++    'sheng_charge_auth_set_fw_variant',
++    'sheng_charge_auth_set_fw_writes_allowed',
+ )
+ 
+ battery_src = (PACKAGE / 'ShengBattery.cpp').read_text()
+@@ -42,8 +47,11 @@ if missing:
+     raise SystemExit(f'FAIL battery contract: missing {missing} in ShengBattery.cpp')
+ 
+ battmgr_src = (PACKAGE / 'ShengBattmgr.c').read_text()
+-if 'put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND)' in battmgr_src or 'prop == SHENG_BATTMGR_INPUT_SUSPEND' in battmgr_src:
+-    raise SystemExit('FAIL battmgr contract: 0x2a (SHENG_BATTMGR_INPUT_SUSPEND) must be read-only, never written')
++if ('put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND)' in battmgr_src or
++    'put32(out + 16, SHENG_BATTMGR_INPUT_SUSPEND_OS1)' in battmgr_src or
++    'prop == SHENG_BATTMGR_INPUT_SUSPEND' in battmgr_src or
++    'prop == SHENG_BATTMGR_INPUT_SUSPEND_OS1' in battmgr_src):
++    raise SystemExit('FAIL battmgr contract: 0x2a/0x26 (SHENG_BATTMGR_INPUT_SUSPEND*) must be read-only, never written')
+ if 'put32(out + 16, SHENG_BATTMGR_SMART_CHG)' not in battmgr_src:
+     raise SystemExit('FAIL battmgr contract: missing OP_BOARD_SET write to SHENG_BATTMGR_SMART_CHG (0x70)')
+ 

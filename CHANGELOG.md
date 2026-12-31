@@ -1,5 +1,21 @@
 # Changelog
 
+## 2027-01-01 — `v20`（HyperOS 4 `OS4.0.4.0` 适配 + 待机防冻死 + 黄金树中文静音双系统 + 纯净桌面）
+
+- **HyperOS 4 (`OS4.0.4.0.XNXCNXM`) 双系统与 120W 快充自适应**：
+  - 合入 `UniXNU-sheng #385`（`96bfd4a` + `7c9d94d`），自动识别 `OS1.0.1.0` / `OS4.0.4.0` / `OS4.0.24` 三套 `battmgr` 固件属性表并保留 `ShengChargeAuth.host_role_sent` 兼容字段；主机侧 19,924 项电池/快充/温控测试全部通过。
+  - 从官方 `OS4.0.4.0` 完整包提取精准原厂 `boot.img`（`5.15.197-android13-8-00017-g6a42d5ffa908-ab15936251`），适配 HyperOS 4 活跃槽位 `boot_b`。
+- **待机死机根治 & 上游驱动同步**：
+  - 新增 `configs/unixnu-v20-16k.toml`，显式写入 `platform-sleep=0 disp-standby=0`（965 B < 999 B 上限）覆盖 `BootWatchdogPolicy.c` 默认值，并设置 `timeout = 0`。
+  - 同步合入 `ShengUfs #29/#30`（`43b6abb`，保留 `"macos"` 分区）、`QcomIris #13`（`766752f` 固件初始化超时重试）、`NativeTouchID`（`2ccaa14`）及 `AppleKeyStoreState #14`（`609b1eb`）。
+- **黄金树极简中文双系统启动器（`dualboot/kshimc/`）**：
+  - 重构 `kShimC4sheng-3OS` 的 `menu_atlas.h`、`atlas_wallpaper.jpg`（`2400×1600` 基线 4:2:0 JPEG，`304 KB`）与 `sheng_answers_defconfig`：仅保留 `macOS` / `Android` / `重启` / `关机` 4 项，固定默认 10 秒启动 `macOS`，开启完整中文界面。
+  - 修复 macOS 下 `clang + ld.lld` 编译 4 MiB `kShimC.bin` 的 `.relas` 缺失问题（1,519 条 `R_AARCH64_RELATIVE` 全部通过 8 字节对齐与边界审计）。
+- **全程零代码刷屏无缝启动 & 纯净桌面**：
+  - 新增 `scripts/patch_uefi_silent.py`（5 处 UEFI 静音补丁：Sec `ClearFrameBuffer` NOP、46 处 `FrameBufferSerialPortLib` 静音、`UniXNUMenuSelect` 直接返回默认项、禁用 `[Si]` `BootLogo.bmp`、`GraphicsConsoleDxe` `OutputString`/`ClearScreen` 返回 `EFI_SUCCESS`，并过递归 `VolInfo` 校验）。
+  - 新增 `scripts/enable_clean_boot.sh`：停用 `org.unixnu.sheng-session-restorer` 并关闭/锁定 `loginwindow` 重启恢复列表，实现重启纯净进桌面。
+- **补丁与文档**：新增 `patches/v20/`、`dualboot/kshimc/`、`docs/v20-verification.md`，更新 `README.md`、`docs/COMPONENT_VERSIONS.md`、`docs/FLASH_AND_RECOVERY.md`。
+
 ## 2026-12-30 — `v19`（DPU 4 层直扫 + Touch ID/AKS #13 + NativeMetal `86303fe` + 跨平板温控调频）
 
 - **DPU 4 层硬件直扫合成**：完整同步 `UniXNU-sheng` 主线 `d08f67e`（`#355/#359/#370`）与 `GopFramebuffer` `9c23b50`（`#31/#32/#33` + 4 层直扫），`BootWatchdogPolicy.c` 的 `vmm-hide` 同步加入 `WindowServer`；实机验证 `IOMFBNumLayers = {MaxNumLayers=4}`、`CursorPlane = 3`。

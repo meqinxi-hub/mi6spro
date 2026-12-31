@@ -1,0 +1,575 @@
+diff --git a/README.md b/README.md
+index 8387222..5a5e920 100644
+--- a/README.md
++++ b/README.md
+@@ -2,6 +2,12 @@
+ 
+ Native Touch ID (Mesa BiometricKit) support for the sheng board on macOS.
+ 
++## Documentation
++
++- [Userland Integration Guide](docs/userland-integration.md) — kernel
++  control-channel ABI, userland bridge/daemon adaptation steps, and checklist
++  for porting NativeTouchID to another device.
++
+ ## Architecture
+ 
+ - `sheng_biometricd.m` — Mesa BiometricKit XPC server daemon. It implements the
+diff --git a/docs/userland-integration.md b/docs/userland-integration.md
+new file mode 100644
+index 0000000..0c445f0
+--- /dev/null
++++ b/docs/userland-integration.md
+@@ -0,0 +1,529 @@
++# NativeTouchID 用户端接入指南 / NativeTouchID Userland Integration Guide
++
++> This document describes how the NativeTouchID userland stack
++> (`BiometricKit` daemon + sensor/kernel bridge) talks to a device-specific
++> kernel implementation, and what another device port needs to implement on the
++> userland side. The reference implementation is the sheng (Xiaomi Pad 6S Pro,
++> SM8550) port and targets macOS 27.3 (26C5035r).
++
++---
++
++## 中文 [[English](#english)]
++
++### 1. 职责边界
++
++NativeTouchID 提供的是 **用户态 Touch ID（Mesa / BiometricKit）栈**：
++
++- `sheng_biometricd.m`：实现 `BiometricKitXPCServer`，作为 `/usr/libexec/biometrickitd`
++  被系统原有的 `com.apple.biometrickitd` launchd job 启动，向 `biometrickitd` /
++  `LocalAuthentication` / `coreauthd` 暴露指纹录入、匹配、删除、设备状态等 XPC 接口。
++- `sheng_fpc_bridge.c/.h`：用户态桥接层，把 `BiometricKit` 操作转换为对内核控制通道
++  `org.unixnu.fingerprint` 的命令；当前参考实现针对 sheng 的 FPC1020 / `fpcsheng.mbn`
++  TA 协议。
++- `sheng_auth_private.h`、`sheng_auth_policy.h`、`sheng_auth_alignment.h`：
++  `BiometricKit` / `BiometricSupport` 私有声明和授权/状态辅助代码，按 macOS 27.3
++  (26C5035r) 核对。
++- `FingerprintDb.h`、`FingerprintBio.h`、`FingerprintPolicy.h`：TA 模板数据库传输、
++  每启动一次的 BIO_INIT 状态、操作锁等辅助代码。
++- `stubs/`：构建时使用的 `BiometricKit.framework` / `BiometricSupport.framework`
++  最小 `.tbd` 声明。
++
++**内核侧**（例如 sheng 的 `UniXNU-sheng/package/FingerprintProbe.cpp`）负责：
++
++- 传感器供电、复位、IRQ；
++- 通过 QTEE/TrustZone 加载签名 TA 固件并与其通信；
++- 模板数据库的安全存储（sheng 使用 UFS RPMB listener 与 TA 包裹的 DB）；
++- ACM 凭据注入（sheng 现在从 kernelcache 符号生成绑定，不再写死函数偏移）；
++- AKS BioUnlock 触发（通过内核 hook 置位 `sls=7` 等状态）；
++- 必要时发布 `/arm-io/mesa` 节点，让系统识别 Mesa 生物识别设备。
++
++**关键点：NativeTouchID 不包含、也不依赖 AppleCredentialManager 的函数偏移。**
++ACM 函数如何定位是内核侧实现细节。只要内核控制通道 ABI 不变，内核从固定偏移改成
++基于内核符号的绑定，用户态不需要修改。用户态需要自己适配的是：**传感器/TA 协议、
++BiometricKit 私有接口、文件路径与身份目录策略，以及内核控制通道客户端。**
++
++### 2. 用户态 ↔ 内核控制通道 ABI
++
++内核侧需要暴露名为 `org.unixnu.fingerprint` 的 `kern_ctl` 控制通道。共享头文件
++`ShengFingerprint.h` 由内核仓库提供，用户态构建时应直接引用它，不要复制一份不同步
++的定义。
++
++基本打开方式（见 `sheng_fpc_bridge.c:sheng_fpc_open`）：
++
++```c
++socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
++ioctl(fd, CTLIOCGINFO, &ctl_info);      // ctl_name = "org.unixnu.fingerprint"
++connect(fd, &sockaddr_ctl, ...);        // sc_id = ctl_info.ctl_id, sc_unit = 0
++```
++
++控制选项（`setsockopt` / `getsockopt`，`SYSPROTO_CONTROL` 级别）：
++
++| 常量 | 值 | 方向 | 用途 |
++| --- | --- | --- | --- |
++| `SHENG_FP_CTL_GET_STATUS` | 1 | `getsockopt` | 读取 `ShengFpCtlStatus` 状态 |
++| `SHENG_FP_CTL_RESET` | 2 | `setsockopt` | 复位传感器 |
++| `SHENG_FP_CTL_LOAD_KM` | 3 | `setsockopt` | 加载 KeyMint TA（sheng Gatekeeper 流程需要） |
++| `SHENG_FP_CTL_SELECT_TA` | 4 | `setsockopt` | 选择后续命令发往 FPC TA (0) 还是 KM TA (1) |
++| `SHENG_FP_CTL_BIO_UNLOCKED` | 5 | `setsockopt` | 通知内核执行一次 AKS BioUnlock |
++| `SHENG_FP_CTL_ACM_MATCH` | 6 | `setsockopt` | 向内核提交一次 ACM 匹配凭据 |
++
++TA 命令通过 `send()` / `recv()` 传输：
++
++- 请求：4 字节小端 `payload_len` + `payload`；
++- 响应：8 字节头（4 字节小端 `ta_status` + 4 字节小端 `payload_len`）+ `payload`；
++- `payload` 前 8 字节：`uint32_t target_id`（`+0x00`）+ `uint32_t cmd_id`（`+0x04`），
++  后面是各 TA 模块自己的字段；
++- 共享头里提供了 `sheng_fp_ctl_parse_req()`、`sheng_fp_ctl_pack_rsp_hdr()`、
++  `sheng_fp_ctl_parse_rsp_hdr()`、`sheng_fp_pack_ta_cmd()` 等辅助函数，建议直接使用。
++
++**ACM 匹配请求**使用完全固定的结构 `ShengFpAcmMatch`（定义在 `ShengFingerprint.h`）：
++
++```c
++typedef struct {
++    uint32_t user_id;
++    uint32_t acm_scope;
++    uint32_t acm_context_len;
++    uint8_t  acm_context[SHENG_FP_ACM_MAX_CTX]; // 256
++    uint8_t  identity_uuid[16];
++    uint8_t  catacomb_uuid[16];
++    uint8_t  db_hash[32];
++    uint8_t  keybag_uuid[16];
++} ShengFpAcmMatch;
++```
++
++用户态桥接头 `sheng_fpc_bridge.h` 里的 `sheng_fpc_acm_match` 顺序与内核结构一致，
++桥接层在 `sheng_fpc_add_acm_match()` 中填充 `ShengFpAcmMatch` 并通过
++`setsockopt(..., SHENG_FP_CTL_ACM_MATCH, &req, sizeof(req))` 发给内核；源文件用
++`_Static_assert(SHENG_FPC_ACM_MAX_CTX == SHENG_FP_ACM_MAX_CTX, ...)` 保证上下文长度
++一致。改动结构体字段时，内核头、桥接头、桥接实现必须同步更新。
++
++**BioUnlock 请求**无 payload：`setsockopt(fd, SYSPROTO_CONTROL,
++SHENG_FP_CTL_BIO_UNLOCKED, NULL, 0)`。内核负责在 AKS 层产生带 TTL 的解锁状态。
++
++**失败语义（Fail-Closed）**：
++
++- `SHENG_FP_CTL_ACM_MATCH` / `SHENG_FP_CTL_BIO_UNLOCKED` 返回错误时，用户态必须认为
++  本次 ACM 添加或解锁失败；
++- 匹配失败、identity 不在当前用户/选中 blob 中、显示休眠中不应发送 ACM 成功凭据；
++- 不要伪造 `BKMatchDetailCredentialAdded` 或 `BKMatchDetailUnlocked`。
++
++### 3. 用户态桥接层适配（`sheng_fpc_bridge.c`）
++
++对新型号，保留 `sheng_fpc_bridge.h` 中导出给 daemon 的函数签名，按自身硬件/TA 替换
++实现细节：
++
++1. **打开控制通道与操作锁**
++   - 修改 `SHENG_FP_CTL_NAME`（若你的内核使用其他通道名）及 `sheng_fpc_open()`；
++   - sheng 使用 `/var/run/sheng-fp-operation.lock` 做跨进程操作锁，可按需替换路径；
++   - `sheng_fpc_open()` 只负责打开 ctl socket 和记录 DB 路径，不加载 TA。
++
++2. **TA 选择与命令封装**
++   - `fpc_select_ta()` / `fpc_ta_cmd()` / `fpc_ta_cmd_param()`；
++   - `ShengFingerprint.h` 中当前 FPC 命令号、target ID、最小 buffer 大小和响应字段
++     偏移（如 `+0x10`、`+0x14`、`+0x18`、`+0x1c`、`+0x30`）来自 sheng 的
++     `fpcsheng.mbn`，换传感器/TA 固件时必须按自己的固件协议重新核对。
++
++3. **模板数据库与每启动状态**
++   - `sheng_fpc_ensure_ready()`：首次使用时发送 TA 初始化、读取包裹后的模板 DB；
++   - `sheng_fpc_save_db()`：通过 TA 导出包裹后的 DB，原子写回文件（sheng 默认
++     `/var/db/sheng-fp/db.bin`）；
++   - `FingerprintDb.h` 当前使用 DB 命令 14/15/16/17 传输（packet 头 0x20 字节），
++     同样是 TA 协议常量，换 TA 需重新核对；
++   - `FingerprintBio.h` 记录 `/var/run/sheng-fp-bio-state`，保证每次启动只做一次
++     不可中断的 BIO_INIT；可按平台调整路径或保留语义；
++   - 如果带 Gatekeeper/硬件认证流程，适配偶端的 `sheng_fpc_enroll_step` /
++     `sheng_fpc_identify` 等实现，并同步更新 `FingerprintPolicy.h` / DB 相关逻辑。
++
++4. **ACM 与 BioUnlock**
++   - `sheng_fpc_add_acm_match()` 只做结构填充和 `setsockopt`，不直接调用任何内核
++     函数指针，也不关心内核里 ACM 如何解析；
++   - `sheng_fpc_arm_bio_unlock()` 只调用 `SHENG_FP_CTL_BIO_UNLOCKED`；
++   - 内核返回错误时，两个函数都返回 `-1`，由 daemon 记录并保持未添加/未解锁状态。
++
++5. **控制通道状态查询**
++   - `fpc_get_status()` 用 `getsockopt(SHENG_FP_CTL_GET_STATUS)` 读取 `ShengFpCtlStatus`
++     用于 `uwatch`/诊断/日志；如果字段不适用于你的设备，至少保留 `version` 和
++     `stage`/错误码字段。
++
++### 4. daemon 适配（`sheng_biometricd.m`）
++
++1. **BiometricKit 私有接口**
++   - `sheng_auth_private.h` 中声明的 `BiometricKitXPCServer`、
++     `BiometricKitIdentity`、`BiometricMatchOperation`、`UserProtectedConfig`、
++     `SystemProtectedConfig`、`BKCatacomb` 等来自 macOS 27.3 (26C5035r) 私有
++     `BiometricKit` / `BiometricSupport`；升级系统版本时必须重新对照 dyld shared cache
++     核对 selector、属性名、protocol 与行为。
++   - 通过 `class_getInstanceVariable([BiometricKitXPCServer class], "_catacomb")`
++     按名字获取父类 ivar，不要写死 ivar 偏移。
++   - 如果目标系统框架二进制结构不同，更新 `stubs/BiometricKit.framework` 和
++     `stubs/BiometricSupport.framework` 的 `.tbd`，并确保以 `-framework` 链接。
++
++2. **身份目录与 Catacomb**
++   - sheng 用 `BKCatacomb` 保存每个 UID 的 identity 元数据（UUID ↔ FID 映射），
++     路径和策略在 `sheng_biometricd.m` 顶部配置；换设备时应按自己的存储位置/多用户
++     策略调整；
++   - `BiometricKitIdentity` 的 `uuid`、`userID`、`entity`、`matchCount` 等字段用于
++     匹配结果回传和 `coreauthd` 关联；`identityForFid:user:` 必须能根据 TA 返回的
++     `matched_fid` 找到对应 identity。
++
++3. **匹配流程（参考 `performMatchCommand:`）**
++   - 从 `BiometricMatchOperation` 读取 `userID`、`acmContext`、`forUnlock`、
++     `forCredentialSet`、`selectedIdentitiesBlob` 等；
++   - 通过桥接层 `sheng_fpc_begin_identify` → `sheng_fpc_identify` 获取 `matched` 和
++     `matched_fid`；
++   - 校验 identity 存在且在当前用户 / 选中 blob 范围内；
++   - 若存在 `acmContext`：获取该用户的 catacomb UUID、DB hash、keybag UUID，调用
++     `sheng_fpc_add_acm_match()`，记录 `credentialAdded`；
++   - 若 `forUnlock` 且该用户开启了生物识别解锁，按策略调用
++     `sheng_fpc_arm_bio_unlock()`，记录 `armed`；
++   - `matchResult:` 的 `details` 中如实填写 `BKMatchDetailCredentialAdded`、
++     `BKMatchDetailUnlocked`、`BKMatchDetailLockoutState`；
++   - 任何失败都返回未匹配/未添加/未解锁，不要伪造成功。
++
++4. **显示休眠与匹配保持（可选但推荐）**
++   - sheng 通过 `NSWorkspaceScreensDidSleepNotification` /
++     `NSWorkspaceScreensDidWakeNotification` 维护显示休眠状态，休眠期间不提前发送
++     ACM/BioUnlock，并把匹配结果暂存到唤醒后再处理；
++   - 其他设备可按自己的锁屏/息屏策略实现，但原则相同：息屏期间不要在后台完成需要
++     用户可见授权结果的解锁动作。
++
++5. **AKS 查询辅助**
++   - `sheng_aks_query()` / `sheng_aks_bag_uuid()` 通过 IOKit 打开
++     `AppleKeyStore`，当前使用 user client selector 7 / 17 / 23，并解析 DeviceState
++     DER 中的 `ss`、`sls`、`sb`、`sfa` 字段；
++   - 这些 selector/字段属于 macOS ABI，换系统版本要重新核对；如果目标平台不提供
++     同名接口，可替换为等价查询，但 ACM 匹配所需的 `keybag_uuid` 和 lockout 状态必须
++     来自真实 AKS 数据。
++
++### 5. 构建与安装
++
++- 编译 `sheng_biometricd.m` 时需要 Objective-C ARC，并链接 `Foundation`、`IOKit`、
++  `BiometricSupport`、`BiometricKit`、`CoreGraphics`、`AppKit`；
++- 编译 `sheng_fpc_bridge.c` 时需要包含内核仓库的 `ShengFingerprint.h`（sheng 构建脚本
++  用 `-I<device>/package`）；
++- 产物命名为 `sheng-biometricd`，在打包 addon 时同时放到
++  `libexec/biometrickitd`，通过 `/usr/libexec` union mount 覆盖系统同名二进制，让
++  原厂 `com.apple.biometrickitd` launchd job 直接启动它；不需要独立 app、PAM、
++  SecurityAgent 插件或自定义 LaunchDaemon；
++- 内核启动参数需要打开指纹驱动（sheng 为 `fingerprint=1`），内核 probe 启动时发布
++  `/arm-io/mesa` 节点（如果目标平台需要 Mesa 节点）。
++
++### 6. 新机型适配检查清单
++
++**内核侧需要提供：**
++
++- [ ] 传感器供电/复位/IRQ 初始化；
++- [ ] QTEE/TrustZone TA 加载与命令通道；
++- [ ] 模板数据库安全存储与读取；
++- [ ] `org.unixnu.fingerprint` 控制通道，实现 `GET_STATUS`、`RESET`、`LOAD_KM`、
++      `SELECT_TA`、`BIO_UNLOCKED`、`ACM_MATCH`（或与用户态一致的自定义命令集）；
++- [ ] `ACM_MATCH` 中完成凭据注入。sheng 当前通过 kernelcache 符号 fixture 生成汇编
++      绑定调用 `AppleCredentialManager` 符号，不再保存固定偏移；其他机型也可以选择
++      自己的内核符号绑定/等价实现，但用户态只依赖控制通道 ABI；
++- [ ] `BIO_UNLOCKED` 在 AKS keybag 中产生可过期的 BioUnlock 状态；
++- [ ] 发布 `/arm-io/mesa`。
++
++**用户态需要适配：**
++
++- [ ] `sheng_fpc_bridge.c` 的 TA 命令号/响应偏移/DB 传输协议；
++- [ ] DB、Gatekeeper、锁文件与 BIO_INIT receipt 路径；
++- [ ] `sheng_auth_private.h` 的 BiometricKit 选择器/属性与 `.tbd` stubs；
++- [ ] `sheng_biometricd.m` 的身份目录存储路径、用户范围、显示休眠/唤醒策略；
++- [ ] `SHENG_FP_CTL_*` 选项和 `ShengFpAcmMatch` 大小/字段与内核头完全一致
++      （保留 `_Static_assert`）；
++- [ ] AKS selector/DER 字段（或替换成目标平台等价实现）。
++
++**版本升级时：**
++
++- [ ] 重新核对 macOS 27.3 (26C5035r) 之外的 BiometricKit selector/属性；
++- [ ] 重新核对 AKS user client selector 与 DER 字段；
++- [ ] 重新核对传感器固件 TA 命令号与响应偏移；
++- [ ] 如果内核 ACM 使用符号 fixture，重新生成/校验 kernelcache 符号 fixture 和
++      哈希；只要控制通道 ABI 不变，NativeTouchID 用户态源码不需要跟着改。
++
++### 7. 验证建议
++
++1. 编译 `sheng-biometricd` 和 `sheng_fpc_bridge.c` 无警告；
++2. 内核日志出现指纹 probe ready，`SHENG_FP_CTL_NAME` socket 能打开；
++3. 录入/匹配日志出现 `match ok`，ACM 场景出现 `match acm ... add=1`；
++4. 解锁场景出现 `unlock=1 armed=1`，锁屏/密码界面能完成 `LocalAuthentication`；
++5. 错误指纹、息屏匹配、`acmContext` 为空、控制通道返回错误时保持 Fail-Closed；
++6. 如果内核 ACM 改成符号绑定：确认构建日志出现
++   `Fingerprint ACM: 8 kernel symbols bound`，且 `fingerprint-acm-26C5035r.json`
++   的 `kernelcache_sha256` 与当前 collection 一致。
++
++---
++
++## English
++
++### 1. Responsibility boundary
++
++NativeTouchID is the **userland Touch ID (Mesa / BiometricKit) stack**:
++
++- `sheng_biometricd.m`: implements `BiometricKitXPCServer` as
++  `/usr/libexec/biometrickitd`, started by the stock `com.apple.biometrickitd`
++  launchd job, and exposes enroll/match/delete/device-state XPC services to
++  `biometrickitd` / `LocalAuthentication` / `coreauthd`.
++- `sheng_fpc_bridge.c/.h`: userland bridge that turns `BiometricKit` operations
++  into commands on the kernel control channel `org.unixnu.fingerprint`; the
++  current implementation speaks the sheng FPC1020 / `fpcsheng.mbn` TA protocol.
++- `sheng_auth_private.h`, `sheng_auth_policy.h`, `sheng_auth_alignment.h`:
++  private `BiometricKit` / `BiometricSupport` declarations and authorization /
++  status helpers verified against macOS 27.3 (26C5035r).
++- `FingerprintDb.h`, `FingerprintBio.h`, `FingerprintPolicy.h`: TA template DB
++  transfer, once-per-boot BIO_INIT receipt, and operation-lock helpers.
++- `stubs/`: minimal `.tbd` framework stubs used at build time for
++  `BiometricKit.framework` and `BiometricSupport.framework`.
++
++The **kernel side** (for example sheng's
++`UniXNU-sheng/package/FingerprintProbe.cpp`) owns:
++
++- sensor power, reset, and IRQ;
++- loading signed TA firmware through QTEE/TrustZone and communicating with it;
++- secure template storage (sheng uses a UFS RPMB listener and a TA-wrapped DB);
++- ACM credential injection (sheng now binds kernelcache symbols instead of
++  hardcoding function offsets);
++- AKS BioUnlock (marking `sls=7` and related state through kernel hooks);
++- publishing `/arm-io/mesa` where the platform needs the Mesa device node.
++
++**Key point: NativeTouchID contains no AppleCredentialManager function offsets
++and does not depend on them.** How the kernel locates ACM functions is a kernel
++implementation detail. As long as the kernel control-channel ABI is unchanged,
++moving the kernel from fixed offsets to kernel-symbol bindings requires no
++userland change. A new device port adapts the **sensor/TA protocol,
++BiometricKit private interfaces, paths/identity-catalog policy, and the
++kernel-control client.**
++
++### 2. Userland ↔ kernel control-channel ABI
++
++The kernel must expose a `kern_ctl` channel named `org.unixnu.fingerprint`. The
++shared header `ShengFingerprint.h` comes from the kernel repository; include it
++directly in the userland build instead of copying an out-of-sync definition.
++
++Basic open sequence (see `sheng_fpc_bridge.c:sheng_fpc_open`):
++
++```c
++socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL);
++ioctl(fd, CTLIOCGINFO, &ctl_info);      // ctl_name = "org.unixnu.fingerprint"
++connect(fd, &sockaddr_ctl, ...);        // sc_id = ctl_info.ctl_id, sc_unit = 0
++```
++
++Control options (`setsockopt` / `getsockopt` at `SYSPROTO_CONTROL` level):
++
++| Constant | Value | Direction | Purpose |
++| --- | --- | --- | --- |
++| `SHENG_FP_CTL_GET_STATUS` | 1 | `getsockopt` | Read `ShengFpCtlStatus` |
++| `SHENG_FP_CTL_RESET` | 2 | `setsockopt` | Reset the sensor |
++| `SHENG_FP_CTL_LOAD_KM` | 3 | `setsockopt` | Load the KeyMint TA (needed by sheng Gatekeeper flow) |
++| `SHENG_FP_CTL_SELECT_TA` | 4 | `setsockopt` | Route later commands to FPC TA (0) or KM TA (1) |
++| `SHENG_FP_CTL_BIO_UNLOCKED` | 5 | `setsockopt` | Request one AKS BioUnlock |
++| `SHENG_FP_CTL_ACM_MATCH` | 6 | `setsockopt` | Submit one ACM match credential to the kernel |
++
++TA commands travel over `send()` / `recv()`:
++
++- Request: 4-byte little-endian `payload_len` + `payload`;
++- Response: 8-byte header (4-byte little-endian `ta_status` + 4-byte little-endian
++  `payload_len`) + `payload`;
++- The first 8 bytes of `payload` are `uint32_t target_id` (`+0x00`) and
++  `uint32_t cmd_id` (`+0x04`), followed by module-specific fields;
++- Use the helpers in the shared header (`sheng_fp_ctl_parse_req()`,
++  `sheng_fp_ctl_pack_rsp_hdr()`, `sheng_fp_ctl_parse_rsp_hdr()`,
++  `sheng_fp_pack_ta_cmd()`).
++
++The **ACM match request** uses the fixed `ShengFpAcmMatch` layout from
++`ShengFingerprint.h`:
++
++```c
++typedef struct {
++    uint32_t user_id;
++    uint32_t acm_scope;
++    uint32_t acm_context_len;
++    uint8_t  acm_context[SHENG_FP_ACM_MAX_CTX]; // 256
++    uint8_t  identity_uuid[16];
++    uint8_t  catacomb_uuid[16];
++    uint8_t  db_hash[32];
++    uint8_t  keybag_uuid[16];
++} ShengFpAcmMatch;
++```
++
++The bridge-visible `sheng_fpc_acm_match` in `sheng_fpc_bridge.h` has the same
++field order. `sheng_fpc_add_acm_match()` fills a `ShengFpAcmMatch` and sends it
++with `setsockopt(..., SHENG_FP_CTL_ACM_MATCH, &req, sizeof(req))`. The bridge
++source enforces `_Static_assert(SHENG_FPC_ACM_MAX_CTX == SHENG_FP_ACM_MAX_CTX,
++...)`. When changing struct fields, update the kernel header, the bridge header,
++and the bridge implementation together.
++
++**BioUnlock request** has no payload:
++`setsockopt(fd, SYSPROTO_CONTROL, SHENG_FP_CTL_BIO_UNLOCKED, NULL, 0)`. The kernel
++is responsible for producing the time-limited AKS unlock state.
++
++**Fail-closed semantics**:
++
++- If `SHENG_FP_CTL_ACM_MATCH` or `SHENG_FP_CTL_BIO_UNLOCKED` returns an error,
++  userland must treat credential injection or unlock as failed;
++- On a failed match, an identity outside the current user / selected blob, or a
++  sleeping display, do not send a successful ACM credential;
++- Never fabricate `BKMatchDetailCredentialAdded` or `BKMatchDetailUnlocked`.
++
++### 3. Userland bridge adaptation (`sheng_fpc_bridge.c`)
++
++For a new model, keep the function signatures exported in
++`sheng_fpc_bridge.h` and replace implementation details for your sensor/TA:
++
++1. **Open the control channel and operation lock**
++   - Update `SHENG_FP_CTL_NAME` (if your kernel uses another channel name) and
++     `sheng_fpc_open()`;
++   - sheng uses `/var/run/sheng-fp-operation.lock` as a cross-process lock;
++     replace the path if needed;
++   - `sheng_fpc_open()` only opens the ctl socket and remembers the DB path; it
++     does not load the TA.
++
++2. **TA selection and command wrapping**
++   - `fpc_select_ta()`, `fpc_ta_cmd()`, `fpc_ta_cmd_param()`;
++   - The FPC command IDs, target IDs, minimum buffer sizes, and response field
++     offsets in `ShengFingerprint.h` (e.g. `+0x10`, `+0x14`, `+0x18`, `+0x1c`,
++     `+0x30`) come from sheng's `fpcsheng.mbn`; a different sensor/TA firmware
++     requires re-verifying these against its protocol.
++
++3. **Template DB and per-boot state**
++   - `sheng_fpc_ensure_ready()` initializes the TA and loads the wrapped DB on
++     first use;
++   - `sheng_fpc_save_db()` exports and atomically writes the TA-wrapped DB
++     (sheng default: `/var/db/sheng-fp/db.bin`);
++   - `FingerprintDb.h` currently transfers the DB with commands 14/15/16/17 and
++     a 0x20-byte packet header; re-verify for your TA;
++   - `FingerprintBio.h` records `/var/run/sheng-fp-bio-state` so BIO_INIT runs
++     once per boot; adapt the path while preserving the semantics;
++   - If your device uses the Gatekeeper/hardware-auth flow, adapt
++     `sheng_fpc_enroll_step` / `sheng_fpc_identify` and the corresponding
++     `FingerprintPolicy.h` / DB logic.
++
++4. **ACM and BioUnlock**
++   - `sheng_fpc_add_acm_match()` only fills the ABI struct and calls
++     `setsockopt`; it has no knowledge of how the kernel resolves ACM;
++   - `sheng_fpc_arm_bio_unlock()` only calls `SHENG_FP_CTL_BIO_UNLOCKED`;
++   - On kernel error, both return `-1` so the daemon logs the failure and keeps
++     the credential/unlock state negative.
++
++5. **Control-channel status**
++   - `fpc_get_status()` uses `getsockopt(SHENG_FP_CTL_GET_STATUS)` and reads
++     `ShengFpCtlStatus` for diagnostics/logging. If some fields do not apply to
++     your device, at least keep `version` plus the stage/error fields.
++
++### 4. Daemon adaptation (`sheng_biometricd.m`)
++
++1. **BiometricKit private interfaces**
++   - `sheng_auth_private.h` declares `BiometricKitXPCServer`,
++     `BiometricKitIdentity`, `BiometricMatchOperation`, `UserProtectedConfig`,
++     `SystemProtectedConfig`, `BKCatacomb`, and related types verified against
++     macOS 27.3 (26C5035r) `BiometricKit` / `BiometricSupport`. When changing OS
++     builds, re-verify selectors, property names, protocols, and behavior against
++     the target dyld shared cache.
++   - Resolve the superclass ivar by name with
++     `class_getInstanceVariable([BiometricKitXPCServer class], "_catacomb")`;
++     do not hardcode ivar offsets.
++   - If framework binaries differ, update the `.tbd` stubs under `stubs/` and
++     link with `-framework`.
++
++2. **Identity catalog and Catacomb**
++   - sheng uses `BKCatacomb` for per-UID identity metadata (UUID ↔ FID mapping);
++     configure your own storage path and multi-user policy at the top of
++     `sheng_biometricd.m`;
++   - Fields such as `uuid`, `userID`, `entity`, and `matchCount` on
++     `BiometricKitIdentity` connect match results to `coreauthd`;
++     `identityForFid:user:` must resolve the TA's `matched_fid`.
++
++3. **Match flow (see `performMatchCommand:` in the reference daemon)**
++   - Read `userID`, `acmContext`, `forUnlock`, `forCredentialSet`,
++     `selectedIdentitiesBlob`, etc. from `BiometricMatchOperation`;
++   - Call `sheng_fpc_begin_identify` → `sheng_fpc_identify` on the bridge to get
++     `matched` and `matched_fid`;
++   - Verify the identity exists and is allowed for the user / selected blob;
++   - If `acmContext` is present, obtain the user's catacomb UUID, DB hash, and
++     keybag UUID and call `sheng_fpc_add_acm_match()`, recording
++     `credentialAdded`;
++   - If `forUnlock` and biometry unlock is enabled for the user, call
++     `sheng_fpc_arm_bio_unlock()` according to policy and record `armed`;
++   - Fill `BKMatchDetailCredentialAdded`, `BKMatchDetailUnlocked`, and
++     `BKMatchDetailLockoutState` truthfully in `matchResult:`;
++   - On any failure, return no match / no credential added / not unlocked.
++
++4. **Display sleep and held matches (optional but recommended)**
++   - sheng tracks display sleep with `NSWorkspaceScreensDidSleepNotification`
++     and `NSWorkspaceScreensDidWakeNotification`, withholds ACM/BioUnlock while
++     asleep, and holds a match until wake;
++   - adapt to your platform's lock/sleep policy, but keep the rule: never
++     complete a user-visible unlock authorization while the display is asleep.
++
++5. **AKS query helpers**
++   - `sheng_aks_query()` / `sheng_aks_bag_uuid()` open `AppleKeyStore` through
++     IOKit, currently use user-client selectors 7 / 17 / 23, and parse `ss`,
++     `sls`, `sb`, and `sfa` from the DeviceState DER;
++   - those selectors/fields are macOS ABI and must be re-verified per OS build.
++     If the target platform exposes an equivalent interface instead, adapt it,
++     but ACM matching must still obtain a genuine `keybag_uuid` and lockout state
++     from AKS.
++
++### 5. Build and install
++
++- Compile `sheng_biometricd.m` with Objective-C ARC and link `Foundation`,
++  `IOKit`, `BiometricSupport`, `BiometricKit`, `CoreGraphics`, and `AppKit`;
++- Compile `sheng_fpc_bridge.c` with the kernel repository's
++  `ShengFingerprint.h` on the include path (the sheng build passes
++  `-I<device>/package`);
++- Name the daemon binary `sheng-biometricd` and package it as
++  `libexec/biometrickitd`, overlaid onto `/usr/libexec` by a union mount so the
++  stock `com.apple.biometrickitd` launchd job starts it directly. No standalone
++  app, PAM module, SecurityAgent plug-in, or custom LaunchDaemon is needed;
++- Enable the kernel fingerprint driver with the boot argument (sheng:
++  `fingerprint=1`); the kernel probe publishes `/arm-io/mesa` when the platform
++  needs that node.
++
++### 6. New-model adaptation checklist
++
++**Kernel side:**
++
++- [ ] Sensor power/reset/IRQ init;
++- [ ] QTEE/TrustZone TA load and command transport;
++- [ ] secure template storage and retrieval;
++- [ ] `org.unixnu.fingerprint` control channel implementing `GET_STATUS`,
++      `RESET`, `LOAD_KM`, `SELECT_TA`, `BIO_UNLOCKED`, `ACM_MATCH` (or the same
++      custom command set matched by userland);
++- [ ] ACM credential injection inside `ACM_MATCH`. sheng currently generates
++      assembly bindings from a kernelcache symbol fixture instead of storing
++      fixed offsets; other models may use their own kernel-symbol or equivalent
++      implementation, but userland only relies on the control-channel ABI;
++- [ ] `BIO_UNLOCKED` produces a time-limited BioUnlock state in the AKS keybag;
++- [ ] publish `/arm-io/mesa`.
++
++**Userland side:**
++
++- [ ] `sheng_fpc_bridge.c`: TA command IDs, response offsets, DB transfer protocol;
++- [ ] DB, Gatekeeper, lock-file, and BIO_INIT receipt paths;
++- [ ] `sheng_auth_private.h`: BiometricKit selectors/properties and `.tbd` stubs;
++- [ ] `sheng_biometricd.m`: identity-catalog path, user scope, display sleep/wake policy;
++- [ ] `SHENG_FP_CTL_*` options and `ShengFpAcmMatch` size/fields must match the
++      kernel header exactly (keep the `_Static_assert`);
++- [ ] AKS selectors/DER fields (or a target-platform equivalent).
++
++**On OS upgrades:**
++
++- [ ] re-verify BiometricKit selectors/properties beyond macOS 27.3 (26C5035r);
++- [ ] re-verify AKS user-client selectors and DER fields;
++- [ ] re-verify sensor TA command IDs and response offsets;
++- [ ] if the kernel ACM path uses a symbol fixture, regenerate/verify the
++      kernelcache symbol fixture and hashes. As long as the control-channel ABI
++      is unchanged, the NativeTouchID userland source does not need to change.
++
++### 7. Suggested verification
++
++1. Build `sheng-biometricd` and `sheng_fpc_bridge.c` without warnings;
++2. Kernel log shows fingerprint probe ready and the `SHENG_FP_CTL_NAME` socket opens;
++3. Enroll/match logs show `match ok`, and ACM flows show `match acm ... add=1`;
++4. Unlock flows show `unlock=1 armed=1` and `LocalAuthentication` succeeds on the lock/password UI;
++5. Wrong finger, display-asleep match, empty `acmContext`, or control-channel
++   errors remain fail-closed;
++6. If the kernel ACM path uses symbol bindings, confirm the build log prints
++   `Fingerprint ACM: 8 kernel symbols bound` and that
++   `fingerprint-acm-26C5035r.json` has the current collection's
++   `kernelcache_sha256`.
+diff --git a/sheng_biometricd.m b/sheng_biometricd.m
+index 894e82c..52fa263 100644
+--- a/sheng_biometricd.m
++++ b/sheng_biometricd.m
+@@ -1338,7 +1338,6 @@ - (int)performEnrollCommand:(BiometricEnrollOperation *)op
+ 
+     uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
+     NSUUID *uuid = [NSUUID UUID];
+-    NSString *fingerName = [self nextDefaultFingerNameForUser:uid];
+     [self activateDeviceOperation:op];
+     BiometricKitXPCExportedClientObject *client = op.client;
+     dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
+@@ -1457,7 +1456,9 @@ - (int)performEnrollCommand:(BiometricEnrollOperation *)op
+                                 ident.type = 1;
+                                 ident.attribute = 0;
+                                 ident.entity = (int)fid;
+-                                ident.name = fingerName;
++                                // Settings assigns the default "Finger N" name itself and calls updateIdentity: right
++                                // after enrollment. Prefilling "Finger 1" here makes it count an existing named
++                                // identity and start naming at "Finger 2".
+                                 ident.creationTime = [NSDate date];
+                                 int rc = [self publishEnrolledIdentity:ident];
+                                 if (rc) {

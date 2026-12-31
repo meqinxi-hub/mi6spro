@@ -1,0 +1,22 @@
+diff --git a/vendor/kshim/tools/build_runtime.py b/vendor/kshim/tools/build_runtime.py
+index 592094c..0be1ea8 100644
+--- a/vendor/kshim/tools/build_runtime.py
++++ b/vendor/kshim/tools/build_runtime.py
+@@ -4,6 +4,7 @@ import argparse
+ import hashlib
+ import json
+ from pathlib import Path
++import os
+ import re
+ import subprocess
+ 
+@@ -31,7 +32,8 @@ def main():
+     binary = out / "kShimC.bin"
+     if binary.stat().st_size != 0x400000:
+         raise ValueError("Manifest runtime must occupy exactly 4 MiB")
+-    undefined = subprocess.check_output(["aarch64-linux-gnu-nm", "-u", out / "kShimC.elf"], text=True)
++    nm_bin = os.environ.get("KSHIM_TOOLCHAIN_PREFIX", "aarch64-linux-gnu-") + "nm"
++    undefined = subprocess.check_output([nm_bin, "-u", out / "kShimC.elf"], text=True)
+     if undefined.strip():
+         raise ValueError("Unresolved symbols: " + undefined)
+     report = {"profile": args.config.name, "mode": "manifest", "bytes": binary.stat().st_size,

@@ -1,0 +1,46 @@
+{
+  "UniXNU": {
+    "commit": "bc21736e328e53e20c7bf23b6abda33c28858be2",
+    "subject": "chore(submodules): pin AppleKeyStoreState #14 for v20"
+  },
+  "UniXNU-sheng": {
+    "commit": "7c9d94deee4be6d294cd5e6d7dca77d58e1079f4",
+    "subject": "fix(battery): keep host_role_sent field in ShengChargeAuth for #323/#385 compatibility"
+  },
+  "NativeMetal": {
+    "commit": "86303fe18fde3d23e9e11ec7a075b2730dd016c7",
+    "subject": "perf(objc): add bounded in-memory NMV2AirMemCache (IR3 LRU) for sandboxed processes"
+  },
+  "Adreno740": {
+    "commit": "9bf9160945029173f2c64a688f8caed8d74927c5",
+    "subject": "Merge pull request #48 from zus12873/fix/scanout-abort-and-ubwc-lifecycle"
+  },
+  "GopFramebuffer": {
+    "commit": "9c23b508716d5aef18e2cbc319fcb7c8c1e00444",
+    "subject": "Merge remote-tracking branch 'origin/feat/sheng-dpu4-latest'"
+  },
+  "AppleKeyStoreState": {
+    "commit": "609b1ebb30d0b9c05f8cd49366f27f5488de8891",
+    "subject": "feat(keybag): opt-in unlocked reporting for passcode-less keybags"
+  },
+  "Ath12kWifi": {
+    "commit": "b8a1ef054bac9fb14ab43f5a7cc20b9fa0313e77",
+    "subject": "Merge remote-tracking branch 'origin/main' into v19-16k"
+  },
+  "QcomIris": {
+    "commit": "766752f8e326af2b8374a5d9b18179e3ae6afb77",
+    "subject": "fix(core): recover cleanly from refused or timed-out firmware init"
+  },
+  "QcomCamera": {
+    "commit": "96de4b500c2a796a2d07231f6712dec44e955f99",
+    "subject": "fix(isp): improve color pipeline and output BT.709"
+  },
+  "NativeTouchID": {
+    "commit": "2ccaa14cfb6d44a9b2bf73d72c54a8c8c0f053bf",
+    "subject": "Merge pull request #3 from lihaoyun6/fix/enroll-default-finger-name"
+  },
+  "ShengUfs": {
+    "commit": "43b6abb8f33793bae3e417aece8dea16bc9d0e53",
+    "subject": "Guard log window geometry against unsigned underflow"
+  }
+}

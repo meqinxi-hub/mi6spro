@@ -1,0 +1,158 @@
+diff --git a/src/IrisCore.c b/src/IrisCore.c
+index 00b340e..b829038 100644
+--- a/src/IrisCore.c
++++ b/src/IrisCore.c
+@@ -101,11 +101,19 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
+     c->last_busy_ms = c->ops->now_ms(c->ops->context);
+     /* iris_wait_for_system_response, the lock dropped */
+     if (!c->ops->wait_init(c->ops->context, QCOM_IRIS_RESPONSE_TIMEOUT_MS)) {
+-        c->state = QcomIrisCoreError;
+         note(c, "iris: no answer to the system init");
+-        return -ETIMEDOUT;
++        ret = -ETIMEDOUT;
++        /* If a system_error already arrived and scheduled recovery, let it own cleanup;
++         * otherwise unload firmware and power off now so the core is not wedged in Error. */
++        if (c->state == QcomIrisCoreError) return ret;
++        goto firmware;
+     }
+-    return c->state == QcomIrisCoreInit ? 0 : -EIO;
++    if (c->state != QcomIrisCoreInit) {
++        ret = -EIO;
++        if (c->state == QcomIrisCoreError) return ret;
++        goto firmware;
++    }
++    return 0;
+ firmware:
+     c->ops->unload_firmware(c->ops->context);
+ power:
+@@ -239,9 +247,11 @@ void qcom_iris_core_remove_session(struct qcom_iris_core *c, struct qcom_iris_se
+ /* iris_hfi_gen2_handle_system_error: every session fails, recovery runs after the handler's delay */
+ static void system_error(struct qcom_iris_core *c, uint32_t type)
+ {
++    if (c->state == QcomIrisCoreError) return;
+     c->last_error = type;
+     c->state = QcomIrisCoreError;
+     note(c, "iris: system error");
++    c->ops->signal_init(c->ops->context);
+     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
+         if (c->sessions[i]) qcom_iris_session_fail(c->sessions[i], type);
+     c->ops->schedule_recovery(c->ops->context, QCOM_IRIS_RECOVERY_MS);
+@@ -260,8 +270,8 @@ static void handle(struct qcom_iris_core *c, uint32_t size)
+     qcom_iris_system_handle(c->message, &e);
+     if (e.version[0]) {memcpy(c->version, e.version, sizeof c->version); note(c, c->version);}
+     if (e.error) {system_error(c, e.error_type); return;}
+-    /* iris_hfi_gen2_handle_system_init: a failed init leaves the core in error, the waiter is woken either way */
+-    if (e.init_failed) {c->state = QcomIrisCoreError; c->ops->signal_init(c->ops->context);}
++    /* iris_hfi_gen2_handle_system_init: a failed init rolls back cleanly via qcom_iris_core_init */
++    if (e.init_failed) {c->state = QcomIrisCoreDeinit; c->ops->signal_init(c->ops->context);}
+     else if (e.init_done) c->ops->signal_init(c->ops->context);
+ }
+ 
+@@ -296,6 +306,7 @@ bool qcom_iris_core_thread(struct qcom_iris_core *c)
+ 
+ void qcom_iris_core_recover(struct qcom_iris_core *c)
+ {
++    if (c->state != QcomIrisCoreError) return;
+     c->recoveries++;
+     qcom_iris_core_deinit(c);
+     qcom_iris_core_init(c);
+diff --git a/src/IrisHfi.c b/src/IrisHfi.c
+index 4751d99..bf142fc 100644
+--- a/src/IrisHfi.c
++++ b/src/IrisHfi.c
+@@ -9,7 +9,13 @@ _Static_assert(sizeof(struct qcom_iris_hfi_buffer) == 64, "iris_hfi_buffer");
+ static void copy_in(volatile uint8_t *to, const uint8_t *from, uint32_t n) {for (uint32_t i = 0; i < n; ++i) to[i] = from[i];}
+ static void copy_out(uint8_t *to, const volatile uint8_t *from, uint32_t n) {for (uint32_t i = 0; i < n; ++i) to[i] = from[i];}
+ static void zero(volatile uint8_t *p, size_t n) {for (size_t i = 0; i < n; ++i) p[i] = 0;}
+-static void barrier(void) {__atomic_thread_fence(__ATOMIC_SEQ_CST); __asm__ volatile("dsb sy" ::: "memory");}
++static void barrier(void)
++{
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#if defined(__aarch64__) || defined(__arm__)
++    __asm__ volatile("dsb sy" ::: "memory");
++#endif
++}
+ 
+ static volatile struct qcom_iris_queue_table *table(const struct qcom_iris_queues *q)
+ {
+diff --git a/tests/core_host.c b/tests/core_host.c
+index b58244d..777050a 100644
+--- a/tests/core_host.c
++++ b/tests/core_host.c
+@@ -57,7 +57,7 @@ static void fw_write(unsigned q, const uint8_t *message, uint32_t size)
+ }
+ 
+ /* ---- the firmware ---- */
+-static enum {Answer, Refuse, Silent} mode;
++static enum {Answer, Refuse, Silent, WatchdogDuringInit} mode;
+ static unsigned commands, inits, versions, ifpcs, pc_preps;
+ static struct qcom_iris_core core;
+ static void fw_run(void)
+@@ -69,7 +69,7 @@ static void fw_run(void)
+             struct qcom_iris_hfi_writer w;
+             if (p->type == HFI_CMD_INIT) {
+                 ++inits;
+-                if (mode == Silent) continue;
++                if (mode == Silent || mode == WatchdogDuringInit) continue;
+                 qcom_iris_hfi_begin(&w, out, sizeof out, 0, 0);
+                 qcom_iris_hfi_add(&w, HFI_CMD_INIT, mode == Answer ? HFI_FW_FLAGS_SUCCESS : 0, HFI_PAYLOAD_NONE, HFI_PORT_NONE, 0, NULL, 0);
+                 fw_write(QcomIrisMsgQ, out, qcom_iris_hfi_size(&w));
+@@ -105,6 +105,7 @@ static char trace[512];
+ static void step(const char *s) {strcat(trace, s); strcat(trace, " ");}
+ static bool signalled, irq_enabled;
+ static int scheduled_suspend = -1, scheduled_recovery = -1;
++static unsigned recovery_requests;
+ static uint64_t now;
+ static char last_log[160];
+ static int ctrl_on(void *c) {(void)c; step("ctrl-on"); return 0;}
+@@ -122,11 +123,16 @@ static bool wait_init(void *c, unsigned ms)
+     (void)c;
+     assert(ms == 1000);
+     signalled = false;
+-    interrupt(1u << 2);
++    if (mode == WatchdogDuringInit) {
++        irq_enabled = false; /* primary watchdog handler disables the line */
++        interrupt(1u << 3);
++    } else {
++        interrupt(1u << 2);
++    }
+     return signalled;
+ }
+ static void signal_init(void *c) {(void)c; signalled = true;}
+-static void recovery(void *c, unsigned ms) {(void)c; scheduled_recovery = (int)ms;}
++static void recovery(void *c, unsigned ms) {(void)c; ++recovery_requests; scheduled_recovery = (int)ms;}
+ static void suspend_later(void *c, unsigned ms) {(void)c; scheduled_suspend = (int)ms;}
+ static uint64_t now_ms(void *c) {(void)c; return now;}
+ static void log_text(void *c, const char *t) {(void)c; snprintf(last_log, sizeof last_log, "%s", t);}
+@@ -199,11 +205,28 @@ int main(void)
+     qcom_iris_core_deinit(&core);
+     assert(core.state == QcomIrisCoreDeinit && !core.powered);
+     mode = Refuse;
+-    assert(qcom_iris_core_init(&core) == -EIO && core.state == QcomIrisCoreError);
+-    assert(qcom_iris_core_init(&core) == -EINVAL);
++    assert(qcom_iris_core_init(&core) == -EIO);
++    assert(core.state == QcomIrisCoreDeinit && !core.powered && !irq_enabled);
++    mode = Answer;
++    assert(!qcom_iris_core_init(&core) && core.powered && irq_enabled);
+     qcom_iris_core_deinit(&core);
+     mode = Silent;
+-    assert(qcom_iris_core_init(&core) == -ETIMEDOUT && core.state == QcomIrisCoreError);
++    assert(qcom_iris_core_init(&core) == -ETIMEDOUT);
++    assert(core.state == QcomIrisCoreDeinit && !core.powered && !irq_enabled);
++    mode = Answer;
++    assert(!qcom_iris_core_init(&core) && core.powered && irq_enabled);
++    const unsigned recovered = core.recoveries;
++    qcom_iris_core_recover(&core); /* stale scheduled recovery must not reset a healthy core */
++    assert(core.recoveries == recovered && core.state == QcomIrisCoreInit);
++    qcom_iris_core_deinit(&core);
++    mode = WatchdogDuringInit;
++    const unsigned recovery_before = recovery_requests;
++    assert(qcom_iris_core_init(&core) == -EIO && core.state == QcomIrisCoreError);
++    assert(core.powered && !irq_enabled && recovery_requests == recovery_before + 1);
++    assert(!interrupt(1u << 3) && recovery_requests == recovery_before + 1);
++    mode = Answer;
++    qcom_iris_core_recover(&core);
++    assert(core.state == QcomIrisCoreInit && core.powered && irq_enabled);
+     qcom_iris_core_deinit(&core);
+     printf("core: init, runtime suspend and resume, dispatch, watchdog recovery, refused and silent init: ok\n");
+     return 0;
