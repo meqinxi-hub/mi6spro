@@ -1,6 +1,8 @@
-# 从零编译与打包指南（macOS 主机，`v18.4` 原生 16 KiB）
+# 从零编译与打包指南（macOS 主机，原生 16 KiB）
 
-本文档说明如何在 Apple Silicon Mac 上从源码编译并打包 **小米平板 6S Pro（`sheng`，16GB RAM + 1TB / 双系统 `macos` 分区）** 的原生 **16 KiB 页** macOS 27.3 (`26C5035r`) 镜像（`boot_a` 双系统 + `boot_b` 独立直启）。
+> **首次从原厂单系统装机？** 如果你的平板尚未拆分 `userdata` / 还没有第一份可启动的 16K macOS 参考镜像（用来提供配对 `VROOTKEY` 与 APFS Data 卷 UUID），请先按 **[`docs/FIRST_TIME_INSTALL.md`](FIRST_TIME_INSTALL.md)** 完成首次分区、生成专属根镜像与初始化 Data 卷，再回到本文档做增量编译升级。
+
+本文档说明如何在 Mac 上从源码编译并打包 **小米平板 6S Pro（`sheng`，16GB RAM + 1TB / 双系统 `macos`/`unixnu` 分区）** 的原生 **16 KiB 页** macOS 27.3 (`26C5035r`) 镜像（双系统 + 独立直启）。
 
 ---
 

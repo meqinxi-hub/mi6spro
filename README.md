@@ -12,7 +12,7 @@
 >   - 电池、音频、无线与显示：`UniXNU-sheng #409`（`AppleSmartBatteryPack` + `Bank`）、`#415` + `QcomDwc3 #7/#10`（USB Audio 预链接与 xHCI slot 390 IR2 等时中断）、`#416`（可选宽迟滞硬件旁路限流，融合 `#385` 三固件 120W 快充）、`ShengUfs #26/#33/#29/#30`（保持 `macos` 优先）、`GopFramebuffer #37`、`Ath12kWifi #35/#36`、`QcomIris #6/#7/#8/#13`。
 >   - 跨平板体验增强：`vmm-hide` 扩至 1024 B 覆盖 **34 个守护进程**（补齐 iCloud/日历/查找/App Store）；ADT `/chosen/text-fixups` 扩至 **7 条**（加入 OPPO `#548` Finder 分数缩放缩略图防 140% CPU 飙升）；启动参数保持 `platform-sleep=1 platform-sleep-psci=0 disp-standby=0`（短按电源键正常息屏且无 PSCI 深睡死机）。
 >
-> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [编译刷机十项铁律](docs/PITFALLS_CHECKLIST.md) · [双系统 UI 定制](dualboot/kshimc/README.md) · [v21 验证记录](docs/v21-verification.md) · [v20 验证记录](docs/v20-verification.md) · [CHANGELOG](CHANGELOG.md)
+> **快速导航**：[实机效果](#实机达成效果) · [单系统从零首装底座](docs/FIRST_TIME_INSTALL.md) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [编译刷机十项铁律](docs/PITFALLS_CHECKLIST.md) · [双系统 UI 定制](dualboot/kshimc/README.md) · [v21 验证记录](docs/v21-verification.md) · [v20 验证记录](docs/v20-verification.md) · [CHANGELOG](CHANGELOG.md)
 >
 > **仓库与 Release 说明**：`main` 分支托管全部源码补丁、构建/打包脚本、配置和文档，**不上传 `.img` 大体积镜像（含设备专属 `VROOTKEY` / Data UUID 及系统固件）**；版本里程碑通过 [GitHub Releases](https://github.com/meqinxi-hub/mi6spro/releases) 发布完整补丁归档与 SHA-256 校验清单，镜像请按文档本地一键构建。
 
@@ -155,6 +155,7 @@ mi6spro/
 │       ├── build_runtime.py                   # 支持 KSHIM_TOOLCHAIN_PREFIX 的构建脚本
 │       └── README.md                          # clang + ld.lld 裸机编译与 .relas 审计指南
 ├── docs/
+│   ├── FIRST_TIME_INSTALL.md                  # 单系统 16GB+1TB 从零分区与首装底座指南（解决首次 VROOTKEY / UUID）
 │   ├── PITFALLS_CHECKLIST.md                  # 实机踩坑总结：编译与刷机 10 条铁律
 │   ├── COMPONENT_VERSIONS.md                  # 当前 v21 精确源码 commit、子模块 pin 与镜像哈希
 │   ├── BUILD_GUIDE.md                         # 从零编译与一键打包指南
