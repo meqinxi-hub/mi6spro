@@ -1,6 +1,22 @@
-# 上游跟进与 Issue / PR 跟踪（`v19` 基线）
+# 上游跟进与 Issue / PR 跟踪（`v21` 基线）
 
-## 0. `v19` 跟踪的上游基线（2026-12-30）
+## 0. `v21` 跟踪的上游基线与合入清单（2027-01-02）
+
+| 仓库 | 基线 / 精确 Commit | 合并与状态说明 |
+| :--- | :--- | :--- |
+| `UniXNU/UniXNU` | `upstream/main` `c2ed8a26` → `e49f7556` | 完整合并 `#486`（ObjC++ NativeMetal 构建）、`#482`、`#460`（arm64e LSE），cherry-pick `#464/#465`（非缓存页刷线/Normal-NC）、`#480`（5 项 Turnip 修复）、`#479`（AppSync） |
+| `UniXNU/UniXNU-sheng` | `c8e61186` | 合入 `#419`（SM8550 `FEAT_TLBIRANGE`）、`#409`（`AppleSmartBatteryPack`/`Bank`）、`#415`（USB Audio 预链接与 xHCI slot 390）、`#416`（可选宽迟滞硬件旁路限流，融合 `#385` 三固件快充）；新增 `BootReset.c` 16K 对齐 `SDAM48` 永久清零、34 进程 `vmm-hide`（1024 B）、OPPO `#548` Finder 修复 |
+| `UniXNU/NativeMetal` | `origin/main` `ad9c3c7` → `2e598781` | 完整同步 `#119/#143/#146/#156/#163/#164/#178/#179/#182/#190`，叠加 3 笔本地调优（`ir3_nosalu` VALU/常量分区 + `NMV2AirMemCache` LRU），16K 签名 CDHash `bdba959e13d99c0974f3f2229d95c4264b918387` |
+| `UniXNU/DarwinBoot` | `9331c3bf` | 居中 202×240 抗锯齿纯白苹果 Logo RLE + 移除右下角绿块 + 切出 MMU 前整帧 PoC 刷缓存 |
+| `UniXNU/ArmCpu` | `origin/main` `eac4e926` | 同步 `#18`（SPI 槽位 24→64） |
+| `UniXNU/GopFramebuffer` | `4191e033` | 合入 `#37`（硬件唤醒防残留 standby）；跳过缺板级后端的 `#36` |
+| `UniXNU/ShengUfs` | `origin/main` `e66c36f` → `a341591e` | 同步 `#26`（可配自旋阈值）与 `#33`，保留 `#29/#30` 与 `"macos"` 第一优先级 |
+| `UniXNU/Ath12kWifi` | `08c570cc` | 合入 `#36`（开放热点清旧 WPA）+ `#35`（AWDL HWDP 同步回收 / 冷重启 / WoW & MHI M3 恢复），保留 802.1X |
+| `UniXNU/QcomDwc3` | `origin/main` `7a21e1b` → `78096c89` | 同步 `#7`（UCSI 主机保护）+ `#10`（xHCI IR2 等时音频） |
+| `UniXNU/QcomIris` | `origin/main` `9ed2ac7` → `7cc880c0` | 同步 `#7` + `#6`（暂停会话保活）+ `#8`（HEVC Main10）+ `#13`（超时恢复） |
+| **明确跳过（未完成/Draft/高风险）** | — | `UniXNU #475`（Draft 27.3.1）、`GopFramebuffer #36`（缺板级后端）、NPU/Metal 4 ML（`#365/#400/#402`、`#168-#170`）、PSCI 深睡/USB 断电（`ArmCpu #19`、`QcomDwc3 #9`）、A6xx 系列（`NativeMetal #191-#194`）、`ShengUfs #31/#32`、`QcomIris #10` |
+
+## 0.5 历史 `v19` 跟踪的上游基线（2026-12-30）
 
 | 仓库 | 基线 Commit | 合并情况 |
 | :--- | :--- | :--- |

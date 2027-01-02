@@ -4,33 +4,35 @@
 
 上游核心底座基于 [`zus12873/unixnu-huanmeng`](https://github.com/zus12873/unixnu-huanmeng)（幻梦整合分支，基于 `UniXNU` 主线）以及 [`KuriyamaMirai08/kShimC4sheng-3OS`](https://github.com/KuriyamaMirai08/kShimC4sheng-3OS) 双系统引导框架。
 
-> **当前主线版本：`v20`（原生 16 KiB 页 · HyperOS 4 `OS4.0.4.0` 双系统 · 黄金树极简静音启动，2027-01-01 实机验证运行）**
-> - **HyperOS 4 (`OS4.0.4.0.XNXCNXM`) 完整适配 + 多固件 120W 快充自适应**：合入 `UniXNU-sheng #385`（`96bfd4a` + `7c9d94d`），自动识别 `OS1.0.1.0` / `OS4.0.4.0` / `OS4.0.24` 三套 `battmgr` 固件属性表；精准提取官方 `OS4.0.4.0` 内核（`5.15.197-android13-8-00017-g6a42d5ffa908-ab15936251`）封装进活跃槽 `boot_b`。
-> - **待机死机根治 + 上游稳定性补丁**：`configs/unixnu-v20-16k.toml` 显式关闭 `platform-sleep=0 disp-standby=0`（覆盖 `BootWatchdogPolicy.c` 内建默认值），同步合入 `ShengUfs #29/#30`（`43b6abb`）、`QcomIris #13`（`766752f`）、`NativeTouchID`（`2ccaa14`）与 `AppleKeyStoreState #14`（`609b1eb`）。
-> - **黄金树极简中文双系统菜单**：基于 `kShimC4sheng-3OS` 重构 [dualboot/kshimc/](dualboot/kshimc/)，仅保留 **macOS / Android / 重启 / 关机** 4 项，暖黑曜石毛玻璃 + 熔金渐变高亮，固定默认启动 `macOS`（10 秒）。
-> - **全程零代码刷屏无缝启动 + 纯净桌面**：通过 [scripts/patch_uefi_silent.py](scripts/patch_uefi_silent.py) 静音 UEFI `Sec` 清屏、46 处 `FrameBufferSerialPortLib` 显存日志、`[Si]` Logo、`UniXNU 0.1.0` 二级菜单与 `GraphicsConsoleDxe` 文本框，实现黄金树菜单直达苹果读条；配合 [scripts/enable_clean_boot.sh](scripts/enable_clean_boot.sh) 停用 `sheng-session-restorer` 与窗口恢复，实现每次重启纯净进桌面。
+> **当前主线版本：`v21`（原生 16 KiB 页 · HyperOS 4 `OS4.0.4.0` 双系统 · 居中纯白苹果 Logo · 0s BDS 秒启 · 永久根治重启/关机进 Fastboot，2027-01-02 实机验证）**
+> - **永久根治重启与关机再开机进 Fastboot**：定位到 UEFI `ShengPlatformSecLib` 每次启动均向 PMIC `SDAM48` 写入 `mode-bootloader (2)`，而日常启动时 `BootReset.c` 未映射 `saved_sdam_chn` 导致标志永不清零。`v21` 在 `BootReset.c` 改为 16 KiB 页对齐无条件预备通道，待 Data 卷挂载成功进 `launchd` 前立即清零 `SDAM48`（并保留重启/关机二次幂等清零）——早期崩溃仍安全进 Fastboot，正常重启/关机再开机均稳回黄金树双系统菜单。
+> - **原生居中纯白苹果 Logo + 开机提速 3.0 秒**：在 `DarwinBoot` 内嵌 202×240 抗锯齿纯白苹果 Logo（RLE 仅 1,886 B）、移除右下角 24×24 绿块并在切出 MMU 前整帧刷入 PoC 缓存；[scripts/patch_uefi_silent.py](scripts/patch_uefi_silent.py) 升级至 **6 项 UEFI 补丁**，将 `BdsDxe::BdsWait` 死等的 `PcdPlatformBootTimeOut=3` 改为 `0` 直接砍掉 3 秒黑屏等待，选完 macOS 直接纯黑居中白苹果 + 底部读条无缝进桌面。
+> - **三梯队稳定更新全量合入（剔除未完成/Draft 项）**：
+>   - 图形与内存：`NativeMetal` 升至主线 `ad9c3c7`（`#119` 跨芯片 `MTLBinaryArchive`、`#163` NIR 优化、`#164` WebKit 沙盒缓存/sRGB MSAA/UBWC mip、`#156` 10-bit YCbCr、`#178/#179/#146/#182/#143/#190` + 3 笔本地调优，16K 签名 CDHash `bdba959e13d99c0974f3f2229d95c4264b918387`）；`UniXNU` 合入主线 `c2ed8a26` + `#464/#465/#479/#480`；`UniXNU-sheng #419`（SM8550 `FEAT_TLBIRANGE`）；`ArmCpu #18`。
+>   - 电池、音频、无线与显示：`UniXNU-sheng #409`（`AppleSmartBatteryPack` + `Bank`）、`#415` + `QcomDwc3 #7/#10`（USB Audio 预链接与 xHCI slot 390 IR2 等时中断）、`#416`（可选宽迟滞硬件旁路限流，融合 `#385` 三固件 120W 快充）、`ShengUfs #26/#33/#29/#30`（保持 `macos` 优先）、`GopFramebuffer #37`、`Ath12kWifi #35/#36`、`QcomIris #6/#7/#8/#13`。
+>   - 跨平板体验增强：`vmm-hide` 扩至 1024 B 覆盖 **34 个守护进程**（补齐 iCloud/日历/查找/App Store）；ADT `/chosen/text-fixups` 扩至 **7 条**（加入 OPPO `#548` Finder 分数缩放缩略图防 140% CPU 飙升）；启动参数保持 `platform-sleep=1 platform-sleep-psci=0 disp-standby=0`（短按电源键正常息屏且无 PSCI 深睡死机）。
 >
-> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [双系统 UI 定制](dualboot/kshimc/README.md) · [v20 验证记录](docs/v20-verification.md) · [v19 验证记录](docs/v19-verification.md) · [CHANGELOG](CHANGELOG.md)
+> **快速导航**：[实机效果](#实机达成效果) · [从零编译与打包](docs/BUILD_GUIDE.md) · [组件精确版本](docs/COMPONENT_VERSIONS.md) · [刷机与回退](docs/FLASH_AND_RECOVERY.md) · [编译刷机十项铁律](docs/PITFALLS_CHECKLIST.md) · [双系统 UI 定制](dualboot/kshimc/README.md) · [v21 验证记录](docs/v21-verification.md) · [v20 验证记录](docs/v20-verification.md) · [CHANGELOG](CHANGELOG.md)
 >
-> **仓库说明**：按维护约定，本仓库全量托管源码补丁、构建/打包脚本、配置和文档于 `main` 分支，**不提供 Releases、不上传 `.img` 二进制**，镜像请本地一键构建。
+> **仓库与 Release 说明**：`main` 分支托管全部源码补丁、构建/打包脚本、配置和文档，**不上传 `.img` 大体积镜像（含设备专属 `VROOTKEY` / Data UUID 及系统固件）**；版本里程碑通过 [GitHub Releases](https://github.com/meqinxi-hub/mi6spro/releases) 发布完整补丁归档与 SHA-256 校验清单，镜像请按文档本地一键构建。
 
 ---
 
 ## 实机达成效果
 
-| 项目 | 实机状态（`v20`，原生 16 KiB · HyperOS 4 `OS4.0.4.0`） |
+| 项目 | 实机状态（`v21`，原生 16 KiB · HyperOS 4 `OS4.0.4.0`） |
 | :--- | :--- |
-| **页面与内存** | 原生 **16 KiB CPU 页**（`hw.pagesize=16384`），完整识别 **`15.03 GiB`**（`hw.memsize = 16,139,501,568`） |
-| **双系统菜单** | **黄金树极简中文 `kShimC4` 启动器**（`dualboot/kshimc/`）：仅保留 **macOS / Android / 重启 / 关机** 4 项，固定默认 10 秒进 macOS；活跃槽 `boot_b` 双系统（HyperOS 4 `OS4.0.4.0` + macOS `v20`）+ 备槽 `boot_a` 独立静音直启 macOS 兜底 |
-| **无缝静音启动** | 通过 `scripts/patch_uefi_silent.py` 完成 5 处 UEFI 静音补丁，**全程零左侧白条刷屏、零 `SetupKeypad` 报错、零 `[Si]` 黑屏、零 `UniXNU 0.1.0` 二级菜单、零 `DARWINBOOT` 文本框**，黄金树界面直接衔接苹果读条 |
-| **纯净桌面启动** | 通过 `scripts/enable_clean_boot.sh` 停用 `org.unixnu.sheng-session-restorer` 并锁定空 `loginwindow` 重启列表，每次重启干净进桌面不弹旧软件 |
-| **磁盘空间** | **`455 GiB`** APFS Data 卷（适配 1TB 机型拆分 512GB 给 `macos` 分区，`ShengUfs #29/#30` 加固） |
-| **内核与认证** | `UniXNU` `bc21736e`（`#435/#438/#441/#442/#444/#450/#452/#461` 原生 Touch ID 底座）+ `AppleKeyStoreState` `609b1eb`（`#13` BioUnlock / selector 42 Apple 密码修复 + `#14`）+ `NativeTouchID` `2ccaa14` |
-| **快充与温控** | `UniXNU-sheng` `7c9d94de`（`#385` 自动识别 `OS1.0.1.0` / `OS4.0.4.0` / `OS4.0.24` 120W 三固件快充 + 紧缩温控 CPU `82/88/93°C` / GPU `78/84/90°C` + 温和突发 CPU 调度 + LPM 615MHz GPU + `lite=1` + `thermal=1 thermal-level=1`） |
-| **图形与显示** | **DPU 4 层硬件直扫合成**（`GopFramebuffer` `9c23b50`，`MaxNumLayers=4` / `CursorPlane=3`）+ `Adreno740` `9bf9160`（`#47/#48`）+ **NativeMetal `86303fe`**（`2ff51c4` + `#134/#157/#117/#152` 内存级 IR3 LRU 缓存，16 KiB 签名 CDHash `0a6f4b8cbab2faadfb06543bd3fa88c5511d6a12`，339 条缓存），`Metal 3` 正常 |
-| **无线与视频** | `Ath12kWifi` `b8a1ef0`（`#24`–`#31` 802.1X / AWDL / 崩溃恢复）+ `awdl=1`；`QcomIris` `766752f`（`#4/#5/#8/#13` 固件超时重试与 HEVC Main10 硬解） |
-| **待机防冻死** | `configs/unixnu-v20-16k.toml` 显式关闭 `platform-sleep=0 disp-standby=0`（覆盖内核内建默认值），彻底消除待机死机；关闭已证冲突项 `dpu-ubwc=2`、`als=2`、`ufs_ah8=1`、`wifi_aspm=1` |
-| **App 列表与外设** | ADT `/chosen/text-fixups` **6/6** 全部生效（含 `AppPredictionClient`）；外放（`audio=4`）、Wi-Fi `WCN7850`、触控与蓝牙键盘均正常 |
+| **页面与内存** | 原生 **16 KiB CPU 页**（`hw.pagesize=16384`），完整识别 **`15.03 GiB`**（`hw.memsize = 16,139,501,568`）+ `FEAT_TLBIRANGE`（`#419`） |
+| **双系统菜单** | **黄金树极简中文 `kShimC4` 启动器**（`dualboot/kshimc/`）：仅保留 **macOS / Android / 重启 / 关机** 4 项，固定默认 10 秒进 macOS；活跃槽 `boot_b` 双系统（HyperOS 4 `OS4.0.4.0` + macOS `v21`）+ 备槽 `boot_a` 独立静音直启 macOS 兜底 |
+| **白苹果秒启体验** | `DarwinBoot` 内嵌 202×240 抗锯齿纯白苹果 Logo（移除绿块）+ `scripts/patch_uefi_silent.py` **6 项补丁**（5 处静音 + `BdsDxe::BdsWait` 3s→0s 直省 3 秒），黄金树界面直接纯黑居中白苹果 + 底部读条无缝进桌面 |
+| **重启/关机与纯净桌面** | `BootReset.c` 16K 对齐安全映射 + Data 挂载后清零 PMIC `SDAM48`，**重启与关机再开机均稳回双系统菜单不再掉 Fastboot**；配合 `scripts/enable_clean_boot.sh` 重启纯净进桌面不弹旧软件 |
+| **磁盘空间** | **`455 GiB`** APFS Data 卷（适配 1TB 机型拆分 512GB 给 `macos` 分区，`ShengUfs #26/#33/#29/#30`，`macos` 分区优先） |
+| **内核与认证** | `UniXNU` `e49f7556`（主线 `c2ed8a26` + `#464/#465/#479/#480` + `#461` Touch ID）+ `ArmCpu #18` + `AppleKeyStoreState` `609b1eb`（`#13/#14`）+ `NativeTouchID` `2ccaa14` + **34 进程 `vmm-hide`**（1024 B） |
+| **快充、电池与 USB 音频** | `UniXNU-sheng` `c8e61186`（`#385` 三固件 120W 快充 + `#409` `AppleSmartBatteryPack`/`Bank` + `#416` 可选宽迟滞硬件旁路限流 + `#415` & `QcomDwc3 #7/#10` USB Audio 预链接与 IR2 等时音频 + 紧缩温控 CPU `82/88/93°C` / GPU `78/84/90°C` + 温和突发调度 + LPM 615MHz GPU） |
+| **图形与显示** | **DPU 4 层硬件直扫合成**（`GopFramebuffer` `4191e03` 含 `#37` 唤醒防残留 standby）+ `Adreno740` `9bf9160`（`#47/#48`）+ **NativeMetal `2e59878`**（主线 `ad9c3c7` 含 `#119/#163/#164/#156/#178/#179/#146/#182/#143/#190` + `ir3_nosalu`/`NMV2AirMemCache`，16K 签名 CDHash `bdba959e13d99c0974f3f2229d95c4264b918387`，339 条缓存） |
+| **无线与视频** | `Ath12kWifi` `08c570c`（`#24`–`#31` + `#35/#36` AWDL HWDP 同步回收 / MHI M3 恢复 / 开放热点，保留 802.1X）+ `awdl=1`；`QcomIris` `7cc880c`（`#4`–`#8` + `#13` 暂停保活 / HEVC Main10 / 超时恢复） |
+| **息屏与待机防冻死** | `configs/unixnu-v21-16k.toml` 采用黄金组合 `platform-sleep=1 platform-sleep-psci=0 disp-standby=0`（短按电源键正常息屏且屏蔽 PSCI 深睡死机）；关闭已证冲突项 `dpu-ubwc=2`、`als=2`、`ufs_ah8=1`、`wifi_aspm=1` |
+| **App 列表与访达优化** | ADT `/chosen/text-fixups` **7/7** 全部生效（含 `AppPredictionClient` 与 OPPO `#548` Finder 分数缩放缩略图防 140% CPU 飙升）；外放（`audio=4`）、USB 音频、Wi-Fi `WCN7850`、触控与蓝牙键盘均正常 |
 
 ---
 
@@ -60,9 +62,9 @@
 - **原因**：`huanmeng` 升级了内核音频服务 ABI 与 HAL 插件协议，沿用旧版 `ShengAudio.driver` 会导致连接失败并让 `coreaudiod` 持续空转占用 ~95% CPU。
 - **解法**：使用 `UniXNU-sheng/scripts/build-sheng-audio-hal.py` 重新编译 `arm64e-apple-macos27.0` 版 `ShengAudio.driver`，用 [repack_gpuaddon_audio.py](scripts/repack_gpuaddon_audio.py) 打进 `gpuaddon`，并用 [patch_trustcache.py](scripts/patch_trustcache.py) 将新 CDHash 写入 `trustcache`，同时在 `unixnu.toml` 设置 `audio=4`。
 
-### 5. 在 macOS 里点「重新启动」总是直接掉进 Fastboot
-- **原因**：`uefi-watchdog=1` 开机时为了防止死机变砖，会提前向高通 PMIC 的 `SDAM48` 寄存器写入 `bootloader` 重启标志。正常重启时如果不清零该标志，主板就会直接进 Fastboot。
-- **解法**：应用 [0001-bootreset-clear-bootloader-on-clean-restart.patch](patches/UniXNU-sheng/0001-bootreset-clear-bootloader-on-clean-restart.patch)，在 `kPERestartCPU` / `kPEHaltCPU` 正常重启/关机时无锁清除该标志——**正常重启回双系统菜单，真正死机触发看门狗才进 Fastboot**。
+### 5. 在 macOS 里「重新启动」或「关机再开机」总是直接掉进 Fastboot
+- **原因**：UEFI `ShengPlatformSecLib` 每次进 macOS 都会向高通 PMIC 电池供电寄存器 `SDAM48`（`0x7148`）写入 `mode-bootloader (2)` 作防砖保护；原版 `BootReset.c` 只有在带 `autoreset=<N>` 自动化测试参数时才映射 `saved_sdam_chn`，日常启动时 `saved_sdam_chn` 始终为 `NULL`，导致 `boot_reset_clear_bootloader()` 直接空返回，`SDAM48` 永久残留 `mode-bootloader`——无论点重启还是关机再按电源键都会被 ABL 拦进 Fastboot。
+- **解法**：`v21` 在 `BootReset.c` 中新增 16 KiB 页对齐的 `boot_reset_prepare_sdam()` 无条件预备 SPMI 写通道，并在 `BootWatchdogPolicy.c`（Data 卷挂载成功、进 `launchd` 前）立即清零 `SDAM48`，同时在 `kPERestartCPU` / `kPEHaltCPU` 再次幂等清零——**早期崩了仍进 Fastboot 防砖，正常开机后的重启/关机再开机均稳回双系统菜单**（详见 [patches/v21/0002-unixnu-sheng-v20-to-v21.patch](patches/v21/0002-unixnu-sheng-v20-to-v21.patch)）。
 
 ### 6. 编译 XNU 时 `__PRELINK_TEXT` 段溢出
 - **原因**：源码目录路径过长导致 `__FILE__` 字符串占用过多 `__cstring` 空间（超出 `0x1db750` 限制）。
@@ -135,10 +137,11 @@
 
 ```text
 mi6spro/
-├── README.md                                  # 本说明文档（当前主线 v20）
-├── CHANGELOG.md                               # 版本变更记录（v18.4 → v18.6-cool → v19 → v20）
+├── README.md                                  # 本说明文档（当前主线 v21）
+├── CHANGELOG.md                               # 版本变更记录（v18.4 → v18.6-cool → v19 → v20 → v21）
 ├── configs/
-│   ├── unixnu-v20-16k.toml                    # 当前实机 v20 启动配置（platform-sleep=0, disp-standby=0, timeout=0, lite=1）
+│   ├── unixnu-v21-16k.toml                    # 当前实机 v21 启动配置（platform-sleep=1, platform-sleep-psci=0, disp-standby=0, timeout=0）
+│   ├── unixnu-v20-16k.toml                    # v20 历史配置
 │   ├── unixnu-v19-16k.toml                    # v19 历史配置
 │   ├── unixnu-v18.6-cool-16k.toml             # v18.6-cool 历史配置
 │   ├── unixnu-v18.4-16k.toml                  # v18.4 历史配置
@@ -152,26 +155,29 @@ mi6spro/
 │       ├── build_runtime.py                   # 支持 KSHIM_TOOLCHAIN_PREFIX 的构建脚本
 │       └── README.md                          # clang + ld.lld 裸机编译与 .relas 审计指南
 ├── docs/
-│   ├── COMPONENT_VERSIONS.md                  # 当前 v20 精确源码 commit、子模块 pin 与镜像哈希
+│   ├── PITFALLS_CHECKLIST.md                  # 实机踩坑总结：编译与刷机 10 条铁律
+│   ├── COMPONENT_VERSIONS.md                  # 当前 v21 精确源码 commit、子模块 pin 与镜像哈希
 │   ├── BUILD_GUIDE.md                         # 从零编译与一键打包指南
 │   ├── FLASH_AND_RECOVERY.md                  # HyperOS 4 (boot_b) 刷机、slot-successful:b 与回退指南
 │   ├── UPSTREAM_TRACKING.md                   # 上游基线、Open PR 合入状态与避坑清单
-│   ├── v20-verification.md                    # v20 实机验证记录（HyperOS 4 + 黄金树静音双系统 + 纯净桌面）
+│   ├── v21-verification.md                    # v21 实机验证记录（SDAM48 根治 + 白苹果 Logo + 0s BDS + 三梯队更新）
+│   ├── v20-verification.md                    # v20 历史验证记录
 │   ├── v19-verification.md                    # v19 历史验证记录
 │   ├── v18.6-cool-verification.md             # v18.6-cool 历史验证记录
 │   └── v18.4-verification.md                  # v18.4 历史验证记录
 ├── patches/
-│   ├── v20/                                   # 当前 v20 差分补丁（#385 OS4.0.4.0 快充、ShengUfs #29/#30、QcomIris #13、TouchID、AKS #14）
+│   ├── v21/                                   # 当前 v21 完整差分补丁（9 个仓库差分 + submodule-pins.json）
+│   ├── v20/                                   # v20 历史补丁
 │   ├── v19/                                   # v19 历史补丁
 │   ├── v18.6-cool/                            # v18.6-cool 历史补丁
 │   ├── v18.4/                                 # v18.4 历史补丁
 │   └── ...                                    # 早期通用历史补丁
 └── scripts/
-    ├── patch_uefi_silent.py                   # 5 处 UEFI 静音补丁（去刷屏/去 [Si]/去二级菜单/去小代码框 + VolInfo 校验）
+    ├── patch_uefi_silent.py                   # 6 处 UEFI 补丁（5 处静音 + BdsDxe::BdsWait 3s→0s 提速 + 递归 VolInfo 校验）
     ├── enable_clean_boot.sh                   # macOS 纯净桌面启动脚本（停用 session-restorer + 锁定 loginwindow）
-    ├── build_v18_4_images.py                  # 端到端打包（强制 VROOTKEY/UUID/HMAC/6 条 fixup/双镜像）
+    ├── build_v18_4_images.py                  # 端到端打包（强制 VROOTKEY/UUID/HMAC/text-fixups/双镜像）
     ├── patch_kernel_vroot_uuid.py             # 修补完整 395B VROOTKEY 与 APFS Data UUID
-    ├── patch_chosen_text_fixups.py            # 无损更新 /chosen/text-fixups（6 条配置）
+    ├── patch_chosen_text_fixups.py            # 无损更新 /chosen/text-fixups（默认 v21 7 条配置）
     ├── patch_adt.py                           # 注入 insecure_hpr=1、芯片名与 text-fixups
     ├── patch_trustcache.py                    # 向 trustcache 写入新驱动 CDHash
     ├── pack_boot_images.py                    # 打包双镜像
@@ -183,7 +189,7 @@ mi6spro/
 
 ---
 
-## 已知硬件限制（当前 `v20` 实机状态）
+## 已知硬件限制（当前 `v21` 实机状态）
 
 - **麦克风录音自检未通过**：外放正常；内核虽已合入麦克风默认 2ms 周期（`#273`），但本机 ADSP capture 自检仍报 `status=2`（`capture: st=-12`），麦克风输入暂不可用。
 - **前后摄像头**：上游摄像头源码（`QcomCamera` / Virtual UVC）和 `__NATIVE_RODATA` 修复已在 `v18.4` 编进内核，但默认参数未开启 `cam=1`（未经实机成像调优，暂不建议开启）。

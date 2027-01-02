@@ -1,5 +1,19 @@
 # Changelog
 
+## 2027-01-02 — `v21`（重启/关机进 Fastboot 永久根治 + 居中纯白苹果 Logo + 0s BDS 开机提速 3s + 三梯队稳定更新全合）
+
+- **彻底根治 macOS 重启 / 关机再开机进 Fastboot**：
+  - 定位根因：UEFI `ShengPlatformSecLib` 每次启动均向 PMIC 电池供电寄存器 `SDAM48`（`0x7148`）写入 `mode-bootloader (2)`，原 `BootReset.c` 在无 `autoreset` 时不映射 `saved_sdam_chn`，导致重启与关机均无法清零 `SDAM48`。
+  - 修复方案：在 `BootReset.c` 中新增 16 KiB 页对齐的 `boot_reset_prepare_sdam()` 无条件预备通道；Data 卷挂载成功进入 `launchd` 前（`BootWatchdogPolicy.c`）立即清零 `SDAM48`，并保留 `kPERestartCPU`/`kPEHaltCPU` 幂等清零。前期故障仍安全掉 Fastboot，正常开机后重启/关机再开机均稳回双系统菜单。
+- **居中纯白苹果 Boot Logo + 去绿块 + 开机直省 3.0 秒**：
+  - `DarwinBoot`（`9331c3b`）内嵌 202×240 抗锯齿原生纯白苹果 Logo（RLE 1,886 B），移除右下角 24×24 绿色方块，并在 `ExitBootServices` 后清纯黑、切出 MMU 前整帧刷入 PoC 缓存，彻底消除读条上方空白与末段闪屏。
+  - `scripts/patch_uefi_silent.py` 升级为 **6 项补丁**，新增 `BdsDxe::BdsWait` `PcdPlatformBootTimeOut` `3s → 0s`（`mov w23, #3` → `mov w23, #0`），直接砍掉 3 秒黑屏死等并消除 `[Volume Up] Boot Manager` 提示，递归 `VolInfo` 0 错误通过。
+- **上游三梯队稳定更新全合（严格剔除 Draft/WIP/高风险项）**：
+  - **第一梯队**：`NativeMetal` 同步 `origin/main` `ad9c3c7`（`#119` 跨芯片 `MTLBinaryArchive`、`#163` AIR 通用 NIR 优化、`#164` WebKit 沙盒缓存/sRGB MSAA/UBWC mip、`#156` 10-bit YCbCr、`#178/#179/#146/#182/#143/#190` + 3 笔本地调优，16K 签名 CDHash `bdba959e13d99c0974f3f2229d95c4264b918387`，339 条 `.nmir3` 缓存）；`UniXNU` 合入 `upstream/main` `c2ed8a26`（`#486/#482/#460`）；`ArmCpu #18`；`ShengUfs #26/#33`（保留 `macos` 第一优先级与 `#29/#30`）；`QcomDwc3 #7`；`QcomIris #7`。
+  - **第二梯队**：`UniXNU-sheng #419`（SM8550 `FEAT_TLBIRANGE`）、`#409`（`AppleSmartBatteryPack` + `Bank`）、`#415` + `QcomDwc3 #10`（USB Audio 预链接与 xHCI slot 390 IR2 等时中断）、`#416`（可选宽迟滞硬件旁路限流，融合 `#385` 三固件 120W 快充，33,594 + 1,217 项宿主测试全绿）；`UniXNU #464/#465/#479/#480`；`GopFramebuffer #37`；`Ath12kWifi #35/#36`；`QcomIris #6/#8`。
+  - **第三梯队**：借鉴 `xuliji` 将 `vmm-hide` 扩至 1024 B 覆盖 34 个守护进程；借鉴 `OPPO #548` 向 ADT `/chosen/text-fixups` 新增第 7 条 `Finder,70cbc8,68f90737,cbffff17` 修复分数缩放访达缩略图 140% CPU 飙升。
+- **配置、补丁与文档**：新增 `configs/unixnu-v21-16k.toml`（保持 `platform-sleep=1 platform-sleep-psci=0 disp-standby=0` 电源键息屏黄金组合）、`patches/v21/`（9 仓库完整差分 + `submodule-pins.json`）、`docs/v21-verification.md`，全面更新 `README.md`、`docs/COMPONENT_VERSIONS.md`、`docs/FLASH_AND_RECOVERY.md`、`docs/UPSTREAM_TRACKING.md`、`docs/PITFALLS_CHECKLIST.md`。
+
 ## 2027-01-01 — `v20`（HyperOS 4 `OS4.0.4.0` 适配 + 待机防冻死 + 黄金树中文静音双系统 + 纯净桌面）
 
 - **HyperOS 4 (`OS4.0.4.0.XNXCNXM`) 双系统与 120W 快充自适应**：

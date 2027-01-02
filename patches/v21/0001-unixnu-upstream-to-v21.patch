@@ -1,0 +1,1769 @@
+diff --git a/patches/mesa/turnip-check-null-nir-compute-pipeline.patch b/patches/mesa/turnip-check-null-nir-compute-pipeline.patch
+new file mode 100644
+index 00000000..eba66d4c
+--- /dev/null
++++ b/patches/mesa/turnip-check-null-nir-compute-pipeline.patch
+@@ -0,0 +1,15 @@
++diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
++index 8174ace..6df6d62 100644
++--- a/src/freedreno/vulkan/tu_pipeline.cc
+++++ b/src/freedreno/vulkan/tu_pipeline.cc
++@@ -5052,6 +5052,10 @@ tu_compute_pipeline_create(VkDevice device,
++ 
++       nir_shader *nir = tu_spirv_to_nir(dev, pipeline_mem_ctx, flags,
++                                         stage_info, &key, MESA_SHADER_COMPUTE);
+++      if (!nir) {
+++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+++         goto fail;
+++      }
++ 
++       nir_initial_disasm = executable_info ?
++          nir_shader_as_str(nir, pipeline->base.executables_mem_ctx) : NULL;
+diff --git a/patches/mesa/turnip-check-null-variant-shader-create.patch b/patches/mesa/turnip-check-null-variant-shader-create.patch
+new file mode 100644
+index 00000000..4eec855c
+--- /dev/null
++++ b/patches/mesa/turnip-check-null-variant-shader-create.patch
+@@ -0,0 +1,61 @@
++diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
++index f820197..7d40d48 100644
++--- a/src/freedreno/vulkan/tu_shader.cc
+++++ b/src/freedreno/vulkan/tu_shader.cc
++@@ -3434,9 +3434,15 @@ tu_shader_create(struct tu_device *dev,
++ 
++    struct ir3_shader *ir3_shader =
++       ir3_shader_from_nir(dev->compiler, nir, &options);
+++   VkResult result;
++ 
++    shader->variant =
++       ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
+++   if (!shader->variant) {
+++      ir3_shader_destroy(ir3_shader);
+++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+++      goto fail;
+++   }
++ 
++    if (ir3_exceeds_safe_constlen(shader->variant)) {
++       struct ir3_shader_key safe_constlen_key = *ir3_key;
++@@ -3444,6 +3450,11 @@ tu_shader_create(struct tu_device *dev,
++       shader->safe_const_variant =
++          ir3_shader_create_variant(ir3_shader, &safe_constlen_key,
++                                    executable_info);
+++      if (!shader->safe_const_variant) {
+++         ir3_shader_destroy(ir3_shader);
+++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+++         goto fail;
+++      }
++    }
++ 
++    ir3_shader_destroy(ir3_shader);
++@@ -3513,14 +3524,23 @@ tu_shader_create(struct tu_device *dev,
++       break;
++    }
++ 
++-   VkResult result = tu_upload_shader(dev, shader);
++-   if (result != VK_SUCCESS) {
++-      vk_free(&dev->vk.alloc, shader);
++-      return result;
++-   }
+++   result = tu_upload_shader(dev, shader);
+++   if (result != VK_SUCCESS)
+++      goto fail;
++ 
++    *shader_out = shader;
++    return VK_SUCCESS;
+++
+++fail:
+++   if (shader->variant)
+++      ralloc_free(const_cast<struct ir3_shader_variant *>(shader->variant));
+++   if (shader->safe_const_variant) {
+++      ralloc_free(
+++         const_cast<struct ir3_shader_variant *>(shader->safe_const_variant));
+++   }
+++   vk_pipeline_cache_object_finish(&shader->base);
+++   vk_free(&dev->vk.alloc, shader);
+++   return result;
++ }
++ 
++ static void
+diff --git a/patches/mesa/turnip-lrz-disable-write-on-fs-input-attachments.patch b/patches/mesa/turnip-lrz-disable-write-on-fs-input-attachments.patch
+new file mode 100644
+index 00000000..0f8c2648
+--- /dev/null
++++ b/patches/mesa/turnip-lrz-disable-write-on-fs-input-attachments.patch
+@@ -0,0 +1,153 @@
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++index 81ddbcd..a92ee7f 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -8250,6 +8250,9 @@ tu_next_subpass_lrz(struct tu_cmd_buffer *cmd,
++                     const struct tu_subpass *subpass,
++                     const struct tu_subpass *new_subpass)
++ {
+++   /* LRZ state depends on tu_subpass::input_attachments_written */
+++   cmd->state.dirty |= TU_CMD_DIRTY_LRZ;
+++
++    /* Track LRZ valid state
++     *
++     * TODO: Improve this tracking for keeping the state of the past depth/stencil images,
++diff --git a/src/freedreno/vulkan/tu_lrz.cc b/src/freedreno/vulkan/tu_lrz.cc
++index 1daad1e..2fbc557 100644
++--- a/src/freedreno/vulkan/tu_lrz.cc
+++++ b/src/freedreno/vulkan/tu_lrz.cc
++@@ -1311,6 +1311,16 @@ tu6_calculate_lrz_state(struct tu_cmd_buffer *cmd,
++       tu_lrz_disable_write_for_rp(cmd, "Depth write + blending");
++    }
++ 
+++   /* Reading input attachments is the same case as blending: the draw reads
+++    * results of earlier draws, which may be culled by LRZ writes of later
+++    * draws (including the next draws with the same state). It's only a
+++    * problem if they were written by draws in the render pass.
+++    */
+++   if (fs->fs.reads_input_attachments && cmd->state.subpass->input_attachments_written &&
+++       z_write_enable && !cmd->device->instance->drirc.misc.disable_conservative_lrz) {
+++      tu_lrz_disable_write_for_rp(cmd, "Depth write + input attachment read");
+++   }
+++
++    /* This is a special case because we want to avoid disabling LRZ when a
++     * renderpass starts with depth-only draw calls, or consists entirely
++     * of them, but also has color attachments.
++diff --git a/src/freedreno/vulkan/tu_pass.cc b/src/freedreno/vulkan/tu_pass.cc
++index ca74a28..8347d69 100644
++--- a/src/freedreno/vulkan/tu_pass.cc
+++++ b/src/freedreno/vulkan/tu_pass.cc
++@@ -477,6 +477,40 @@ tu_render_pass_patch_input_gmem(struct tu_render_pass *pass)
++    }
++ }
++ 
+++/* LRZ writes of later draws may cull fragments of earlier draws, whose
+++ * results could be read via input attachments. Mark subpasses reading input
+++ * attachments that may have been written as a color or depth/stencil
+++ * attachment in this or an earlier subpass.
+++ */
+++static void
+++tu_render_pass_mark_input_attachments_written(struct tu_render_pass *pass)
+++{
+++   if (pass->attachment_count == 0)
+++      return;
+++
+++   bool written[pass->attachment_count];
+++   memset(written, 0, sizeof(written));
+++
+++   for (unsigned i = 0; i < pass->subpass_count; i++) {
+++      struct tu_subpass *subpass = &pass->subpasses[i];
+++
+++      for (unsigned j = 0; j < subpass->color_count; j++) {
+++         uint32_t a = subpass->color_attachments[j].attachment;
+++         if (a != VK_ATTACHMENT_UNUSED)
+++            written[a] = true;
+++      }
+++
+++      if (subpass->depth_stencil_attachment.attachment != VK_ATTACHMENT_UNUSED)
+++         written[subpass->depth_stencil_attachment.attachment] = true;
+++
+++      for (unsigned j = 0; j < subpass->input_count; j++) {
+++         uint32_t a = subpass->input_attachments[j].attachment;
+++         if (a != VK_ATTACHMENT_UNUSED && written[a])
+++            subpass->input_attachments_written = true;
+++      }
+++   }
+++}
+++
++ static void
++ tu_render_pass_check_feedback_loop(struct tu_render_pass *pass)
++ {
++@@ -1377,6 +1411,7 @@ tu_CreateRenderPass2(VkDevice _device,
++    }
++ 
++    tu_render_pass_patch_input_gmem(pass);
+++   tu_render_pass_mark_input_attachments_written(pass);
++ 
++    tu_render_pass_check_feedback_loop(pass);
++ 
++@@ -1471,6 +1506,7 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
++       resolve_subpass->input_count = info->colorAttachmentCount + 1;
++       resolve_subpass->color_attachments = cmd_buffer->dynamic_resolve_attachments;
++       resolve_subpass->input_attachments = cmd_buffer->dynamic_input_attachments;
+++      resolve_subpass->input_attachments_written = true;
++       resolve_subpass->multiview_mask = info->viewMask;
++       resolve_subpass->legacy_dithering_enabled = info->flags &
++          VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT;
++@@ -1497,6 +1533,8 @@ tu_setup_dynamic_render_pass(struct tu_cmd_buffer *cmd_buffer,
++    subpass->input_count = info->colorAttachmentCount + 1;
++    subpass->color_attachments = cmd_buffer->dynamic_color_attachments;
++    subpass->input_attachments = cmd_buffer->dynamic_input_attachments;
+++   /* Input attachments are always attachments of the current rendering. */
+++   subpass->input_attachments_written = true;
++    subpass->unresolve_attachments = cmd_buffer->dynamic_unresolve_attachments;
++    subpass->multiview_mask = info->viewMask;
++    subpass->legacy_dithering_enabled = info->flags &
++@@ -1903,6 +1941,7 @@ tu_setup_dynamic_inheritance(struct tu_cmd_buffer *cmd_buffer,
++    subpass->feedback_invalidate = false;
++    subpass->feedback_loop_ds = subpass->feedback_loop_color = false;
++    subpass->input_count = 0;
+++   subpass->input_attachments_written = true;
++    subpass->samples = (VkSampleCountFlagBits) 0;
++    subpass->srgb_cntl = 0;
++    subpass->raster_order_attachment_access = false;
++diff --git a/src/freedreno/vulkan/tu_pass.h b/src/freedreno/vulkan/tu_pass.h
++index 7918f10..318d9da 100644
++--- a/src/freedreno/vulkan/tu_pass.h
+++++ b/src/freedreno/vulkan/tu_pass.h
++@@ -61,6 +61,11 @@ struct tu_subpass
++    /* True if we must invalidate UCHE thanks to a feedback loop. */
++    bool feedback_invalidate;
++ 
+++   /* True if some input attachment may have been written as a color or
+++    * depth/stencil attachment in this or an earlier subpass.
+++    */
+++   bool input_attachments_written;
+++
++    /* In other words - framebuffer fetch support */
++    bool raster_order_attachment_access;
++ 
++diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
++index d99d55c..f820197 100644
++--- a/src/freedreno/vulkan/tu_shader.cc
+++++ b/src/freedreno/vulkan/tu_shader.cc
++@@ -560,6 +560,7 @@ build_bindless(struct tu_device *dev, nir_builder *b,
++       /* Record which input attachments are used for tracking feedback loops */
++       if (dynamic_renderpass)
++          shader->fs.dynamic_input_attachments_used |= (1u << (idx / 2));
+++      shader->fs.reads_input_attachments = true;
++ 
++       BITSET_SET_RANGE_INSIDE_WORD(b->shader->info.textures_used, idx, (idx + bind_layout->array_size * 2) - 1);
++ 
++diff --git a/src/freedreno/vulkan/tu_shader.h b/src/freedreno/vulkan/tu_shader.h
++index 1cd0e89..ab9813d 100644
++--- a/src/freedreno/vulkan/tu_shader.h
+++++ b/src/freedreno/vulkan/tu_shader.h
++@@ -107,6 +107,7 @@ struct tu_shader
++          bool has_fdm;
++ 
++          uint16_t dynamic_input_attachments_used;
+++         bool reads_input_attachments;
++ 
++          struct {
++             uint32_t status;
+diff --git a/patches/mesa/turnip-skip-dynamic-desc-copy-static-binds.patch b/patches/mesa/turnip-skip-dynamic-desc-copy-static-binds.patch
+new file mode 100644
+index 00000000..f1ec463b
+--- /dev/null
++++ b/patches/mesa/turnip-skip-dynamic-desc-copy-static-binds.patch
+@@ -0,0 +1,18 @@
++diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
++index 5527b29..81ddbcd 100644
++--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
+++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
++@@ -5662,7 +5662,12 @@ tu_bind_descriptor_sets(struct tu_cmd_buffer *cmd,
++    }
++    assert(dyn_idx == info->dynamicOffsetCount);
++ 
++-   if (dynamic_offset_offset) {
+++   /* dynamic_offset_offset also counts sets below firstSet, so it
+++    * can be nonzero even when this call consumed no dynamic
+++    * offsets. Only refresh the reserved set when dyn_idx shows
+++    * that we wrote new dynamic descriptors above.
+++    */
+++   if (dyn_idx) {
++       descriptors_state->max_dynamic_offset_size =
++          MAX2(descriptors_state->max_dynamic_offset_size, dynamic_offset_offset);
++ 
+diff --git a/patches/mesa/turnip-unref-cached-shaders-on-compile-fail.patch b/patches/mesa/turnip-unref-cached-shaders-on-compile-fail.patch
+new file mode 100644
+index 00000000..79fae943
+--- /dev/null
++++ b/patches/mesa/turnip-unref-cached-shaders-on-compile-fail.patch
+@@ -0,0 +1,48 @@
++diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
++index 087b4a9..8174ace 100644
++--- a/src/freedreno/vulkan/tu_pipeline.cc
+++++ b/src/freedreno/vulkan/tu_pipeline.cc
++@@ -2050,7 +2050,8 @@ tu_pipeline_builder_compile_shaders(struct tu_pipeline_builder *builder,
++    if (!cache_hit) {
++       if (builder->create_flags &
++           VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR) {
++-         return VK_PIPELINE_COMPILE_REQUIRED;
+++         result = VK_PIPELINE_COMPILE_REQUIRED;
+++         goto fail;
++       }
++ 
++       result = tu_compile_shaders(builder->device,
++@@ -2217,6 +2218,15 @@ fail:
++       vk_pipeline_cache_object_unref(&builder->device->vk,
++                                      &nir_shaders->base);
++ 
+++   for (mesa_shader_stage stage = MESA_SHADER_VERTEX;
+++        stage < ARRAY_SIZE(shaders);
+++        stage = (mesa_shader_stage) (stage + 1)) {
+++      if (shaders[stage]) {
+++         vk_pipeline_cache_object_unref(&builder->device->vk,
+++                                        &shaders[stage]->base);
+++      }
+++   }
+++
++    return result;
++ }
++ 
++diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
++index 7d40d48..0933307 100644
++--- a/src/freedreno/vulkan/tu_shader.cc
+++++ b/src/freedreno/vulkan/tu_shader.cc
++@@ -3761,10 +3761,12 @@ fail:
++    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
++         stage = (mesa_shader_stage) (stage + 1)) {
++       if (shaders[stage]) {
++-         tu_shader_destroy(device, shaders[stage]);
+++         vk_pipeline_cache_object_unref(&device->vk, &shaders[stage]->base);
+++         shaders[stage] = NULL;
++       }
++       if (nir_out && nir_out[stage]) {
++          ralloc_free(nir_out[stage]);
+++         nir_out[stage] = NULL;
++       }
++    }
++ 
+diff --git a/patches/xnu-12377/arm64-daemon-ecore-pinning.patch b/patches/xnu-12377/arm64-daemon-ecore-pinning.patch
+new file mode 100644
+index 00000000..92bd7383
+--- /dev/null
++++ b/patches/xnu-12377/arm64-daemon-ecore-pinning.patch
+@@ -0,0 +1,145 @@
++--- a/osfmk/kern/sched_clutch.c
+++++ b/osfmk/kern/sched_clutch.c
++@@ -5591,9 +5591,115 @@
++  * expired tracking used by stir-the-pot, as the thread
++  * is unblocking.
++  */
+++#if CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
+++/*
+++ * Opt-in daemon E-core placement (boot-arg sched-daemon-ecore=0|1|2, default 0).
+++ *   0  disabled (stock behavior)
+++ *   1  move TH_BUCKET_SHARE_DF of interactive/standard/background launchd daemons to E
+++ *   2  also include adaptive daemons
+++ * Higher QoS buckets, inherited priorities, applications, drivers, and kernel groups stay untouched.
+++ */
+++extern struct thread_group *task_coalition_get_thread_group(task_t task);
+++static uint32_t sched_daemon_ecore_cached;
+++
+++static uint32_t
+++sched_daemon_ecore_level(void)
+++{
+++	uint32_t state = os_atomic_load(&sched_daemon_ecore_cached, relaxed);
+++	if (state == 0) {
+++		uint32_t level = 0;
+++		(void)PE_parse_boot_argn("sched-daemon-ecore", &level, sizeof(level));
+++		if (level > 2) {
+++			level = 2;
+++		}
+++		state = level + 1u;
+++		os_atomic_store(&sched_daemon_ecore_cached, state, relaxed);
+++	}
+++	return state - 1u;
+++}
+++
+++static pset_id_t
+++sched_daemon_ecore_pset_for_type(pset_type_t want)
+++{
+++	for (pset_id_t id = 0; id < sched_num_psets; id++) {
+++		processor_set_t pset = pset_for_id(id);
+++		if (pset != PROCESSOR_SET_NULL && pset->pset_type == want) {
+++			return id;
+++		}
+++	}
+++	return PSET_ID_INVALID;
+++}
+++
+++static int
+++sched_daemon_ecore_wanted(uint32_t apptype, uint32_t level)
+++{
+++	if (level == 0) {
+++		return 0;
+++	}
+++	switch (apptype) {
+++	case TASK_APPTYPE_DAEMON_INTERACTIVE:
+++	case TASK_APPTYPE_DAEMON_STANDARD:
+++	case TASK_APPTYPE_DAEMON_BACKGROUND:
+++		return 1;
+++	case TASK_APPTYPE_DAEMON_ADAPTIVE:
+++		return level >= 2 ? 1 : 0;
+++	case TASK_APPTYPE_NONE:
+++		return -1;
+++	default:
+++		return 0;
+++	}
+++}
+++
+++static void
+++sched_daemon_ecore_update(thread_t thread)
+++{
+++	const uint32_t level = sched_daemon_ecore_level();
+++	if (level == 0 || thread->th_sched_bucket != TH_BUCKET_SHARE_DF) {
+++		return;
+++	}
+++	const pset_id_t e_id = sched_daemon_ecore_pset_for_type(PSET_AMP_E);
+++	const pset_id_t p_id = sched_daemon_ecore_pset_for_type(PSET_AMP_P);
+++	if (e_id == PSET_ID_INVALID || p_id == PSET_ID_INVALID) {
+++		return;
+++	}
+++	struct thread_group *group = thread->thread_group;
+++	task_t task = get_threadtask(thread);
+++	if (group == NULL || task == TASK_NULL ||
+++	    thread_group_get_id(group) <= THREAD_GROUP_CELLULAR ||
+++	    task_coalition_get_thread_group(task) != group) {
+++		return;
+++	}
+++	sched_clutch_bucket_group_t bucket = &sched_clutch_for_thread(thread)->sc_clutch_groups[TH_BUCKET_SHARE_DF];
+++	const pset_id_t now = os_atomic_load(&bucket->scbg_preferred_pset, relaxed);
+++	int wanted = sched_daemon_ecore_wanted(task->requested_policy.trp_apptype, level);
+++	if (wanted > 0 && (thread_group_get_flags(group) & THREAD_GROUP_FLAGS_APPLICATION)) {
+++		wanted = 0;
+++	}
+++	if (wanted < 0 || (wanted > 0) == (now == e_id)) {
+++		return;
+++	}
+++	os_atomic_store(&bucket->scbg_preferred_pset, wanted ? e_id : p_id, relaxed);
+++}
+++
+++static bool
+++sched_daemon_ecore_stays(processor_set_t preferred, processor_set_t target, sched_bucket_t bucket)
+++{
+++	if (sched_daemon_ecore_level() == 0 ||
+++	    preferred->pset_type != PSET_AMP_E || target->pset_type != PSET_AMP_P) {
+++		return false;
+++	}
+++	return pset_is_recommended(preferred) &&
+++	       os_atomic_load(&preferred->pset_runnable_depth[bucket], relaxed) <
+++	       (uint32_t)pset_available_cpu_count(preferred);
+++}
+++#endif /* CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS */
+++
++ static uint32_t
++ sched_edge_run_count_incr(thread_t thread)
++ {
+++#if CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
+++	sched_daemon_ecore_update(thread);
+++#endif
++ 	uint32_t new_count = sched_clutch_run_incr(thread);
++ 	/* Thread is unblocking and so resets its quantum tracking */
++ 	thread->th_expired_quantum_on_lower_core = false;
++@@ -5909,6 +6015,11 @@
++ 	if (edge.sce_migration_allowed == false) {
++ 		return false;
++ 	}
+++#if CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
+++	if (sched_daemon_ecore_stays(preferred_pset, dst_pset, thread->th_sched_bucket)) {
+++		return false;
+++	}
+++#endif
++ 	uint32_t dst_load = shared_rsrc_thread ? (uint32_t)sched_edge_pset_cluster_shared_rsrc_load(dst_pset, shared_rsrc_type) : sched_edge_pset_load_metric(dst_pset, thread->th_sched_bucket);
++ 	if (dst_load == 0
++ #if CONFIG_SCHED_PERF_ISLANDS
++@@ -6561,6 +6672,14 @@
++ 			for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
++ 				/* Set tunables for an edge based on the pset types at either ends of it */
++ 				sched_clutch_edge edge_config = edge_config_defaults[src_pset->pset_type][dst_pset->pset_type];
+++#if CONFIG_SCHED_EDGE && CONFIG_THREAD_GROUPS
+++				if (sched_daemon_ecore_level() > 0 &&
+++				    src_pset->pset_type == PSET_AMP_E &&
+++				    dst_pset->pset_type == PSET_AMP_P &&
+++				    bucket <= TH_BUCKET_SHARE_DF) {
+++					edge_config = weighted_spill;
+++				}
+++#endif
++ #if HAS_MCORE && CONFIG_SCHED_PERF_ISLANDS
++ 				if ((src_pset->pset_type == PSET_AMP_M) && (dst_pset->pset_type == PSET_AMP_M)) {
++ 					if (bucket == TH_BUCKET_SHARE_BG) {
+diff --git a/patches/xnu-12377/arm64-flush-lines-of-uncached-pages.patch b/patches/xnu-12377/arm64-flush-lines-of-uncached-pages.patch
+new file mode 100644
+index 00000000..a5a87993
+--- /dev/null
++++ b/patches/xnu-12377/arm64-flush-lines-of-uncached-pages.patch
+@@ -0,0 +1,24 @@
++Flush the lines of every page that leaves the cacheable type. Apple's caches still hit on a dirty line after the change, a Cortex core
++writes it back later, over what the GPU or a write-combined mapping stored. The single page path flushes already; the batched one
++cleaned only for VM_WIMG_RT.
++
++--- a/osfmk/arm/pmap/pmap.c
+++++ b/osfmk/arm/pmap/pmap.c
++@@ -11090,7 +11090,7 @@ pmap_batch_set_cache_attributes_internal(
++ 				pmap_update_pp_attr_wimg_bits_locked(pai, cacheattr);
++ 			}
++ 
++-			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
+++			if (wimg_bits_new != VM_WIMG_DEFAULT && wimg_bits_prev == VM_WIMG_DEFAULT) {
++ 				rt_cache_flush_pass_needed = true;
++ 			}
++ 
++@@ -11218,7 +11218,7 @@ pmap_batch_set_cache_attributes_internal(
++ 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
++ 			}
++ 
++-			CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
+++			FlushPoC_DcacheRegion(phystokv(paddr), PAGE_SIZE);
++ 
++ 			page_index++;
++ 
+diff --git a/patches/xnu-12377/arm64-uncached-dram-normal.patch b/patches/xnu-12377/arm64-uncached-dram-normal.patch
+new file mode 100644
+index 00000000..c9912c2b
+--- /dev/null
++++ b/patches/xnu-12377/arm64-uncached-dram-normal.patch
+@@ -0,0 +1,17 @@
++Map every uncached DRAM page as Normal non-cacheable. Device-GRE faults on an unaligned access on a Cortex core, Apple's cores allow it:
++CoreGraphics filling a write-combined IOSurface got SIGBUS. is_dram_addr() knows one bank, pa_valid() the managed pages of the others.
++
++--- a/osfmk/arm/pmap/pmap.c
+++++ b/osfmk/arm/pmap/pmap.c
++@@ -6067,6 +6067,11 @@ MARK_AS_PMAP_TEXT static pt_entry_t
++ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
++ {
++ 	pt_entry_t pte;
+++	const unsigned int type = wimg & VM_WIMG_MASK;
+++	if ((type == VM_WIMG_IO || type == VM_WIMG_RT || type == VM_WIMG_POSTED || type == VM_WIMG_POSTED_REORDERED ||
+++	    type == VM_WIMG_POSTED_COMBINED_REORDERED || type == VM_WIMG_WCOMB) && (is_dram_addr(pa) || pa_valid(pa))) {
+++		return ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_NX | ARM_PTE_PNX;
+++	}
++ 
++ 	switch (wimg & (VM_WIMG_MASK)) {
++ 	case VM_WIMG_IO:
+diff --git a/patches/xnu-12377/arm64e-ioservicepm-active-and-overrides.patch b/patches/xnu-12377/arm64e-ioservicepm-active-and-overrides.patch
+new file mode 100644
+index 00000000..8e24b03c
+--- /dev/null
++++ b/patches/xnu-12377/arm64e-ioservicepm-active-and-overrides.patch
+@@ -0,0 +1,90 @@
++--- a/iokit/Kernel/IOServicePM.cpp
+++++ b/iokit/Kernel/IOServicePM.cpp
++@@ -346,6 +346,23 @@
++ //
++ // Initialize power management.
++ //*********************************************************************************
+++
+++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+++extern "C" boolean_t PE_parse_boot_argn(const char *arg_string, void *arg_ptr, int max_arg);
+++static bool
+++unixnuLegacyPmInterest(void)
+++{
+++	static uint32_t cached;
+++	uint32_t state = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+++	if (!state) {
+++		unsigned legacy = 0;
+++		PE_parse_boot_argn("pm-legacy-interest", &legacy, sizeof(legacy));
+++		state = legacy ? 2u : 1u;
+++		__atomic_store_n(&cached, state, __ATOMIC_RELAXED);
+++	}
+++	return state == 2u;
+++}
+++#endif
++ 
++ void
++ IOService::PMinit( void )
++@@ -507,8 +524,14 @@
++ 		assert(fDriverCallEntry);
++ 
++ 		// Check for powerChangeDone override.
+++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+++		if ((!unixnuLegacyPmInterest() && !IS_ROOT_DOMAIN) ||
+++		    OSMemberFunctionCast(void (*)(void),
+++		    getResourceService(), &IOService::powerChangeDone) !=
+++#else
++ 		if (OSMemberFunctionCast(void (*)(void),
++ 		    getResourceService(), &IOService::powerChangeDone) !=
+++#endif
++ 		    OSMemberFunctionCast(void (*)(void),
++ 		    this, &IOService::powerChangeDone)) {
++ 			fPCDFunctionOverride = true;
++@@ -666,6 +689,12 @@
++ {
++ 	IOPlatformExpert *  platform;
++ 
+++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+++	if (!unixnuLegacyPmInterest() && metaCast("AppleUSBHostPort") &&
+++	    addPowerChild(driver) == kIOReturnSuccess) {
+++		return;
+++	}
+++#endif
++ 	platform = getPlatform();
++ 	assert(platform != NULL);
++ 	platform->PMRegisterDevice(this, driver);
++@@ -1338,7 +1367,11 @@
++ 
++ 		root = getPlatform()->getProvider();
++ 		assert(root);
+++#if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+++		if (!root || !unixnuLegacyPmInterest() ||
+++#else
++ 		if (!root ||
+++#endif
++ 		    ((OSMemberFunctionCast(void (*)(void),
++ 		    root, &IOService::powerStateDidChangeTo)) !=
++ 		    ((OSMemberFunctionCast(void (*)(void),
++@@ -9035,6 +9068,7 @@
++ 		return false;
++ 	}
++ 
+++	flags |= kActive;
++ 	queue_init(&fQueue);
++ 	fLock = IOLockAlloc();
++ 	return fLock != NULL;
++@@ -9148,6 +9182,7 @@
++ 		return false;
++ 	}
++ 
+++	flags |= kActive;
++ 	queue_init(&fWorkQueue);
++ 
++ 	fInvokeAction  = invoke;
++@@ -9397,6 +9432,7 @@
++ 		return false;
++ 	}
++ 
+++	flags |= kActive;
++ 	queue_init(&fQueue);
++ 	return true;
++ }
+diff --git a/profiles/arch/arm64e/patches/xnu/series b/profiles/arch/arm64e/patches/xnu/series
+index c1e3d83f..52ce3a62 100644
+--- a/profiles/arch/arm64e/patches/xnu/series
++++ b/profiles/arch/arm64e/patches/xnu/series
+@@ -95,7 +95,9 @@
+ ../../../../../patches/xnu-12377/host-vm-stats-count-ratelimit.patch
+ ../../../../../patches/xnu-12377/memwired-booter-size-accounting.patch
+ ../../../../../patches/xnu-12377/swapin-io-priority.patch
++../../../../../patches/xnu-12377/arm64-uncached-dram-normal.patch
+ ../../../../../patches/xnu-12377/shared-region-size.patch
+ ../../../../../patches/xnu-12377/vm-apple-protect-decrypt-err.patch
+ ../../../../../patches/xnu-12377/csops-entitlements-teamid.patch
+ ../../../../../patches/xnu-12377/arm64-lse-atomics-feature-guard.patch
++../../../../../patches/xnu-12377/arm64-flush-lines-of-uncached-pages.patch
+diff --git a/scripts/appsync/README.md b/scripts/appsync/README.md
+index 1db8ebbc..cb304ef7 100644
+--- a/scripts/appsync/README.md
++++ b/scripts/appsync/README.md
+@@ -39,15 +39,21 @@ ID validation for every `.app` tree on Data (`/private/var/` or `/var/`). This
+ includes installation staging, embedded frameworks and extensions. Original
+ options are restored on success, failure and exceptions.
+ 
+-`Signing.m` first invokes the original verifier. If it rejects a user package,
++`Signing.m` checks whether the `.app` or any nested `.appex` executable omits a
++non-empty `application-identifier` entitlement (which otherwise passes
++`MICodeSigningVerifier` but fails `installd` with `MIInstallerErrorDomain` code
++63), and otherwise invokes the original verifier first. When repair is needed,
+ the adapter locks that bundle, preflights its Mach-O slices, removes obsolete
+ embedded provisioning profiles, and signs the bundle recursively with the
+ signer library inside installd, whose sandbox denies process-fork. The signer
+-preserves existing XML/DER entitlements, regenerates code and resource
+-signatures, and marks signatures without a CMS identity as ad-hoc. The original
+-verifier then validates the result and creates native signing information.
+-Valid packages remain unchanged. Concurrent repairs serialize on the bundle;
+-a failed signer or second validation remains an installation failure.
++preserves existing XML/DER entitlements, synthesizes `application-identifier`
++(reusing an existing `com.apple.developer.team-identifier` or defaulting to
++`UNIXNU0000`) for `.app`/`.appex` executables that omit it without modifying
++frameworks, regenerates code and resource signatures, and marks signatures
++without a CMS identity as ad-hoc. The original verifier then validates the
++result and creates native signing information. Valid packages that already carry
++`application-identifier` remain unchanged. Concurrent repairs serialize on the
++bundle; a failed signer or second validation remains an installation failure.
+ 
+ The signer is [Procursus ldid](https://github.com/ProcursusTeam/ldid), with the
+ small `ldid-adhoc.patch` required by this AMFI path. `signer-sources.json` pins
+diff --git a/scripts/appsync/Signing.m b/scripts/appsync/Signing.m
+index a140ad5c..c13b68a7 100644
+--- a/scripts/appsync/Signing.m
++++ b/scripts/appsync/Signing.m
+@@ -164,6 +164,143 @@ static BOOL repair(NSURL *root, NSError **error) {
+     return YES;
+ }
+ 
++// Inspect a single Mach-O slice's LC_CODE_SIGNATURE embedded entitlements blob
++// (CSSLOT_ENTITLEMENTS = 5, CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xfade7171) for a
++// non-empty string "application-identifier". Unsigned or ad-hoc user bundles
++// that omit this entitlement pass MICodeSigningVerifier but fail installd with
++// MIInstallerErrorDomain Code=63 during application-identifier validation.
++static BOOL thinHasApplicationIdentifier(int fd, uint64_t at, uint64_t end) {
++    uint32_t header[7];
++    if (!readAt(fd, header, sizeof(header), at, end) ||
++        (header[0] != MH_MAGIC && header[0] != MH_MAGIC_64)) return NO;
++    size_t head = header[0] == MH_MAGIC_64 ? 32 : 28;
++    if (at > end || head > end - at || header[5] > end - at - head || header[4] > 16384) return NO;
++    uint64_t cursor = at + head, limit = cursor + header[5];
++    uint32_t sigOff = 0, sigSize = 0;
++    for (uint32_t i = 0; i < header[4]; ++i) {
++        uint32_t command[2];
++        if (!readAt(fd, command, sizeof(command), cursor, limit) || command[1] < 8 ||
++            command[1] > limit - cursor) return NO;
++        if (command[0] == LC_CODE_SIGNATURE && command[1] >= 16) {
++            uint32_t ld[2];
++            if (!readAt(fd, ld, sizeof(ld), cursor + 8, limit)) return NO;
++            sigOff = ld[0];
++            sigSize = ld[1];
++            break;
++        }
++        cursor += command[1];
++    }
++    if (sigSize < 12 || (uint64_t)sigOff > end - at || (uint64_t)sigSize > (end - at) - sigOff) return NO;
++    uint64_t sbAt = at + sigOff;
++    uint64_t sbEnd = sbAt + sigSize;
++
++    uint32_t sbHead[3];
++    if (!readAt(fd, sbHead, sizeof(sbHead), sbAt, sbEnd)) return NO;
++    uint32_t sbMagic = CFSwapInt32BigToHost(sbHead[0]);
++    uint32_t sbLen   = CFSwapInt32BigToHost(sbHead[1]);
++    uint32_t sbCount = CFSwapInt32BigToHost(sbHead[2]);
++    if (sbMagic != 0xfade0cc0u || sbLen < 12 || sbLen > sigSize || sbCount > 64) return NO;
++    uint64_t sbLimit = sbAt + sbLen;
++
++    for (uint32_t i = 0; i < sbCount; ++i) {
++        uint32_t idx[2];
++        uint64_t idxAt = sbAt + 12 + (uint64_t)i * 8;
++        if (!readAt(fd, idx, sizeof(idx), idxAt, sbLimit)) return NO;
++        uint32_t slotType = CFSwapInt32BigToHost(idx[0]);
++        uint32_t blobOff  = CFSwapInt32BigToHost(idx[1]);
++        if (slotType != 5u) continue; // CSSLOT_ENTITLEMENTS
++        if (blobOff < 12 || (uint64_t)blobOff + 8 > sbLen) return NO;
++        uint32_t blobHead[2];
++        if (!readAt(fd, blobHead, sizeof(blobHead), sbAt + blobOff, sbLimit)) return NO;
++        uint32_t bMagic = CFSwapInt32BigToHost(blobHead[0]);
++        uint32_t bLen   = CFSwapInt32BigToHost(blobHead[1]);
++        if (bMagic != 0xfade7171u || bLen <= 8 || bLen > 16u * 1024u * 1024u ||
++            (uint64_t)blobOff + bLen > sbLen) return NO;
++        size_t payloadLen = (size_t)(bLen - 8);
++        NSMutableData *xml = [NSMutableData dataWithLength:payloadLen];
++        if (!xml || !readAt(fd, xml.mutableBytes, payloadLen, sbAt + blobOff + 8, sbLimit)) return NO;
++        id plistObj = [NSPropertyListSerialization propertyListWithData:xml
++                                                                options:NSPropertyListImmutable
++                                                                 format:NULL
++                                                                  error:nil];
++        if (![plistObj isKindOfClass:[NSDictionary class]]) return NO;
++        id appID = ((NSDictionary *)plistObj)[@"application-identifier"];
++        return [appID isKindOfClass:[NSString class]] && [(NSString *)appID length] > 0;
++    }
++    return NO;
++}
++
++static BOOL machoHasApplicationIdentifier(NSURL *execURL) {
++    int fd = open(execURL.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
++    if (fd < 0) return NO;
++    struct stat st;
++    BOOL ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 4;
++    uint32_t magic = 0;
++    if (ok) ok = readAt(fd, &magic, 4, 0, (uint64_t)st.st_size);
++    if (ok && (magic == MH_MAGIC || magic == MH_MAGIC_64)) {
++        ok = thinHasApplicationIdentifier(fd, 0, (uint64_t)st.st_size);
++    } else if (ok && (magic == FAT_CIGAM || magic == FAT_CIGAM_64)) {
++        uint32_t count = 0;
++        ok = readAt(fd, &count, 4, 4, (uint64_t)st.st_size);
++        count = CFSwapInt32BigToHost(count);
++        ok = ok && count > 0 && count <= 32;
++        size_t stride = magic == FAT_CIGAM_64 ? 32 : 20;
++        for (uint32_t i = 0; ok && i < count; ++i) {
++            uint8_t arch[32] = {0};
++            ok = readAt(fd, arch, stride, 8 + (uint64_t)i * stride, (uint64_t)st.st_size);
++            uint64_t offset = 0, size = 0;
++            if (magic == FAT_CIGAM_64) {
++                memcpy(&offset, arch + 8, 8); memcpy(&size, arch + 16, 8);
++                offset = CFSwapInt64BigToHost(offset); size = CFSwapInt64BigToHost(size);
++            } else {
++                uint32_t o, s; memcpy(&o, arch + 8, 4); memcpy(&s, arch + 12, 4);
++                offset = CFSwapInt32BigToHost(o); size = CFSwapInt32BigToHost(s);
++            }
++            ok = ok && offset <= (uint64_t)st.st_size && size <= (uint64_t)st.st_size - offset &&
++                thinHasApplicationIdentifier(fd, offset, offset + size);
++        }
++    } else {
++        ok = NO;
++    }
++    close(fd);
++    return ok;
++}
++
++static BOOL executableBundleMissingApplicationIdentifier(NSURL *bundleDir) {
++    NSURL *infoURL = [bundleDir URLByAppendingPathComponent:@"Info.plist"];
++    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:infoURL];
++    if (![info isKindOfClass:[NSDictionary class]]) return NO;
++    id pkgType = info[@"CFBundlePackageType"];
++    if ([pkgType isKindOfClass:[NSString class]] && [(NSString *)pkgType isEqualToString:@"FMWK"]) return NO;
++    id execObj = info[@"CFBundleExecutable"];
++    id bidObj  = info[@"CFBundleIdentifier"];
++    if (![execObj isKindOfClass:[NSString class]] || ![(NSString *)execObj length] ||
++        ![bidObj isKindOfClass:[NSString class]] || ![(NSString *)bidObj length]) return NO;
++    NSURL *execURL = [bundleDir URLByAppendingPathComponent:(NSString *)execObj];
++    return !machoHasApplicationIdentifier(execURL);
++}
++
++static BOOL bundleTreeMissingApplicationIdentifier(NSURL *root) {
++    if (executableBundleMissingApplicationIdentifier(root)) return YES;
++    NSArray<NSString *> *subDirs = @[@"PlugIns", @"Extensions"];
++    NSFileManager *fm = NSFileManager.defaultManager;
++    for (NSString *sub in subDirs) {
++        NSURL *dir = [root URLByAppendingPathComponent:sub];
++        NSArray<NSURL *> *entries = [fm contentsOfDirectoryAtURL:dir
++                                      includingPropertiesForKeys:@[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey]
++                                                         options:0
++                                                           error:nil];
++        for (NSURL *entry in entries) {
++            NSString *name = entry.lastPathComponent;
++            if (!([name hasSuffix:@".appex"] || [name hasSuffix:@".app"])) continue;
++            NSDictionary *vals = [entry resourceValuesForKeys:@[NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey] error:nil];
++            if ([vals[NSURLIsSymbolicLinkKey] boolValue] || ![vals[NSURLIsDirectoryKey] boolValue]) continue;
++            if (executableBundleMissingApplicationIdentifier(entry)) return YES;
++        }
++    }
++    return NO;
++}
++
+ BOOL ASValidateUserBundle(NSURL *url, BOOL (^validate)(NSError **), NSError **error) {
+     NSURL *canonical = url.URLByResolvingSymlinksInPath.URLByStandardizingPath;
+     NSArray<NSString *> *parts = canonical.pathComponents;
+@@ -181,8 +318,19 @@ BOOL ASValidateUserBundle(NSURL *url, BOOL (^validate)(NSError **), NSError **er
+     BOOL valid = NO;
+     @try {
+         NSError *validationError = nil, *signingError = nil;
++        BOOL repaired = NO;
++        // Proactively repair bundles missing application-identifier before the
++        // native verifier runs so MICodeSigningVerifier observes the synthesized
++        // entitlement on its first pass (avoiding MIInstallerErrorDomain Code=63).
++        if (bundleTreeMissingApplicationIdentifier(root)) {
++            if (!repair(root, &signingError)) {
++                if (error) *error = signingError;
++                return NO;
++            }
++            repaired = YES;
++        }
+         valid = validate(&validationError);
+-        if (!valid && repair(root, &signingError)) {
++        if (!valid && !repaired && repair(root, &signingError)) {
+             validationError = nil;
+             valid = validate(&validationError);
+         }
+diff --git a/scripts/appsync/ldid-adhoc.patch b/scripts/appsync/ldid-adhoc.patch
+index 04823cb8..009f6ce9 100644
+--- a/scripts/appsync/ldid-adhoc.patch
++++ b/scripts/appsync/ldid-adhoc.patch
+@@ -1,9 +1,18 @@
+ --- a/ldid.cpp
+ +++ b/ldid.cpp
+-@@ -1454,6 +1454,31 @@
++@@ -128,6 +128,7 @@
++ std::vector<std::string> cleanup;
++ bool flag_H(false);
++ const char *flag_t(NULL);
+++bool flag_ensure_app_id(false);
++ 
++ template <typename Type_>
++ struct Iterator_ {
++@@ -1453,6 +1454,31 @@
++     operator std::string() const {
+          return std::string(static_cast<char *>(data_), size_);
+      }
+- };
+++};
+ +
+ +// A read-only streambuf backed by an mmap of the file, so reading it does not
+ +// copy it onto the heap. UniXNU signs inside installd, whose jetsam memory
+@@ -28,11 +37,10 @@
+ +
+ +    const void *data() const { return map_.data(); }
+ +    size_t size() const { return map_.size(); }
+-+};
++ };
+  #endif // LDID_NOTOOLS
+  
+- namespace ldid {
+-@@ -2438,6 +2463,9 @@
++@@ -2438,6 +2464,9 @@
+  Hash Sign(const void *idata, size_t isize, std::streambuf &output, const std::string &identifier, const std::string &entitlements, bool merge, const std::string &requirements, const ldid::Signer &signer, const Slots &slots, uint32_t flags, uint8_t platform, const Progress &progress) {
+      Hash hash;
+  
+@@ -42,7 +50,7 @@
+  
+      std::string team;
+      std::string common;
+-@@ -2890,6 +2918,12 @@
++@@ -2890,6 +2919,12 @@
+  }
+  
+  void DiskFolder::Open(const std::string &path, const Functor<void (std::streambuf &, size_t, const void *)> &code) const {
+@@ -55,7 +63,75 @@
+      std::filebuf data;
+      auto result(data.open(Path(path).c_str(), std::ios::binary | std::ios::in));
+      _assert_(result == &data, "DiskFolder::Open(%s)", Path(path).c_str());
+-@@ -3137,6 +3171,16 @@
++@@ -3052,6 +3087,67 @@
++     return data;
++ }
++ 
+++static bool Ends(const std::string &lhs, const std::string &rhs) {
+++    return lhs.size() >= rhs.size() && lhs.compare(lhs.size() - rhs.size(), rhs.size(), rhs) == 0;
+++}
+++
+++// Synthesize application-identifier (and default team ID if absent) for user
+++// .app/.appex executables whose embedded entitlements omit it, preserving all
+++// existing entitlements (such as application-groups) without altering frameworks.
+++static std::string EnsureApplicationIdentifier(const std::string &existingXml,
+++                                               const std::string &overrideXml,
+++                                               const std::string &bundleIdentifier) {
+++    if (bundleIdentifier.empty())
+++        return overrideXml;
+++
+++    auto combined(plist(existingXml));
+++    _scope({ plist_free(combined); });
+++    if (plist_get_node_type(combined) != PLIST_DICT)
+++        return overrideXml;
+++
+++    auto mergedOverride(plist(overrideXml));
+++    _scope({ plist_free(mergedOverride); });
+++    if (plist_get_node_type(mergedOverride) != PLIST_DICT)
+++        return overrideXml;
+++
+++    plist_dict_iter iterator(NULL);
+++    plist_dict_new_iter(mergedOverride, &iterator);
+++    _scope({ free(iterator); });
+++    for (;;) {
+++        char *key(NULL);
+++        plist_t value(NULL);
+++        plist_dict_next_item(mergedOverride, iterator, &key, &value);
+++        if (key == NULL)
+++            break;
+++        _scope({ free(key); });
+++        plist_dict_set_item(combined, key, plist_copy(value));
+++    }
+++
+++    auto readNonEmptyString = [](plist_t dict, const char *key) -> std::string {
+++        plist_t item(plist_dict_get_item(dict, key));
+++        if (item == NULL || plist_get_node_type(item) != PLIST_STRING)
+++            return "";
+++        return plist_s(item);
+++    };
+++
+++    if (!readNonEmptyString(combined, "application-identifier").empty())
+++        return overrideXml;
+++
+++    std::string team(readNonEmptyString(combined, "com.apple.developer.team-identifier"));
+++    if (team.empty()) {
+++        team = "UNIXNU0000";
+++        plist_dict_set_item(mergedOverride, "com.apple.developer.team-identifier", plist_new_string(team.c_str()));
+++    }
+++    std::string appID(team + "." + bundleIdentifier);
+++    plist_dict_set_item(mergedOverride, "application-identifier", plist_new_string(appID.c_str()));
+++
+++    char *xml(NULL);
+++    uint32_t xmlSize(0);
+++    plist_to_xml(mergedOverride, &xml, &xmlSize);
+++    _scope({ free(xml); });
+++    return std::string(xml, xmlSize);
+++}
+++
++ enum Mode {
++     NoMode,
++     OptionalMode,
++@@ -3137,6 +3233,16 @@
+  };
+  
+  static Hash Sign(const uint8_t *prefix, size_t size, std::streambuf &buffer, Hash &hash, std::streambuf &save, const std::string &identifier, const std::string &entitlements, bool merge, const std::string &requirements, const ldid::Signer &signer, const Slots &slots, size_t length, uint32_t flags, uint8_t platform, const Progress &progress) {
+@@ -72,22 +148,53 @@
+      // XXX: this is a miserable fail
+      std::stringbuf temp;
+      put(temp, prefix, size);
+-@@ -3208,6 +3252,14 @@
++@@ -3164,6 +3270,7 @@
++ Bundle Sign(const std::string &root, Folder &parent, const ldid::Signer &signer, State &local, const std::string &requirements, const Functor<std::string (const std::string &, const std::string &)> &alter, bool merge, uint8_t platform, const Progress &progress) {
++     std::string executable;
++     std::string identifier;
+++    std::string package_type;
+  
++     bool mac(false);
++ 
++@@ -3198,6 +3305,9 @@
++                 exit(1);
++             }
++             identifier = plist_s(nodebuf);
+++            nodebuf = plist_dict_get_item(node, "CFBundlePackageType");
+++            if (nodebuf != NULL && plist_get_node_type(nodebuf) == PLIST_STRING)
+++                package_type = plist_s(nodebuf);
++         }));
++     }));
++ 
++@@ -3206,15 +3316,26 @@
++ 
++     progress(root + "*");
++ 
+++    std::string existing_entitlements;
+      std::string entitlements;
+      folder.Open(executable, fun([&](std::streambuf &buffer, size_t length, const void *flag) {
+ +#ifndef LDID_NOTOOLS
+ +        // Analyze reads only the load commands; sign straight from the mapping.
+ +        if (auto *mapped = dynamic_cast<MapBuffer *>(&buffer)) {
+ +            (void) length, (void) flag;
+-+            entitlements = alter(root, Analyze(mapped->data(), mapped->size()));
+++            existing_entitlements = Analyze(mapped->data(), mapped->size());
+++            entitlements = alter(root, existing_entitlements);
+ +            return;
+ +        }
+ +#endif
+          // XXX: this is a miserable fail
+          std::stringbuf temp;
+          copy(buffer, temp, length, progress);
+-@@ -3253,7 +3305,9 @@
++         // XXX: this is a stupid hack
++         pad(temp, 0x10 - (length & 0xf));
++         auto data(temp.str());
++-        entitlements = alter(root, Analyze(data.data(), data.size()));
+++        existing_entitlements = Analyze(data.data(), data.size());
+++        entitlements = alter(root, existing_entitlements);
++     }));
++ 
++     static const std::string directory("_CodeSignature/");
++@@ -3253,7 +3374,9 @@
+      }
+  
+      std::string failure(mac ? "Contents/|Versions/[^/]*/Resources/" : "");
+@@ -98,7 +205,7 @@
+      std::map<std::string, Bundle> bundles;
+  
+      if (!flag_w) {
+-@@ -3268,7 +3322,7 @@
++@@ -3268,7 +3391,7 @@
+              SubFolder subfolder(folder, bundle);
+  
+              State remote;
+@@ -107,3 +214,17 @@
+                  static_cast<const Functor<std::string (const std::string &, const std::string &)> &>(fun([&](const std::string &, const std::string &) -> std::string { return entitlements; }))
+              , merge, platform, progress);
+              local.Merge(bundle, remote);
++@@ -3463,7 +3586,12 @@
++             Slots slots;
++             slots[1] = local.files.at(info);
++             slots[3] = local.files.at(signature);
++-            bundle.hash = Sign(NULL, 0, buffer, local.files[executable], save, identifier, entitlements, merge, requirements, signer, slots, length, 0, platform, Progression(progress, root + executable));
+++            std::string exec_entitlements(entitlements);
+++            if (flag_ensure_app_id && package_type != "FMWK" &&
+++                (root.empty() || Ends(root, ".app/") || Ends(root, ".appex/"))) {
+++                exec_entitlements = EnsureApplicationIdentifier(existing_entitlements, entitlements, identifier);
+++            }
+++            bundle.hash = Sign(NULL, 0, buffer, local.files[executable], save, identifier, exec_entitlements, merge, requirements, signer, slots, length, 0, platform, Progression(progress, root + executable));
++         }));
++     }));
++ 
+diff --git a/scripts/appsync/ldid-library.cpp b/scripts/appsync/ldid-library.cpp
+index cf2d5017..530a6051 100644
+--- a/scripts/appsync/ldid-library.cpp
++++ b/scripts/appsync/ldid-library.cpp
+@@ -89,6 +89,7 @@ int unixnu_ldid_sign_bundle(const char *path, char *message, size_t size) {
+     password.clear();
+     flag_H = false;
+     flag_t = NULL;
++    flag_ensure_app_id = true;
+     do_sha1 = true;
+     do_sha256 = true;
+     cleanup.clear();
+diff --git a/scripts/appsync/test-signing.m b/scripts/appsync/test-signing.m
+index 1744d647..36ff4a4e 100644
+--- a/scripts/appsync/test-signing.m
++++ b/scripts/appsync/test-signing.m
+@@ -17,7 +17,11 @@ int main(int argc, const char **argv) {
+             // The host cannot execute the iOS certificate/provisioning verifier.
+             // Model its first rejection for non-Apple and expired identities,
+             // then independently verify the repaired on-disk signature.
+-            if (calls == 1 && ![mode isEqual:@"valid"]) {
++            if (calls == 1 && [mode isEqual:@"repair"]) {
++                if (nativeError) *nativeError = [NSError errorWithDomain:@"native-fixture" code:13 userInfo:nil];
++                return NO;
++            }
++            if ([mode isEqual:@"reject"] && calls == 1) {
+                 if (nativeError) *nativeError = [NSError errorWithDomain:@"native-fixture" code:13 userInfo:nil];
+                 return NO;
+             }
+@@ -29,8 +33,8 @@ int main(int argc, const char **argv) {
+             while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+             return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+         }, &error);
+-        if ([mode isEqual:@"reject"]) { assert(!accepted && error && calls == 1); }
+-        else { assert(accepted && error == nil); assert(calls == ([mode isEqual:@"valid"] ? 1 : 2)); }
++        if ([mode isEqual:@"reject"]) { assert(!accepted && error && calls <= 1); }
++        else { assert(accepted && error == nil); assert(calls == ([mode isEqual:@"repair"] ? 2 : 1)); }
+     }
+     return 0;
+ }
+diff --git a/scripts/appsync/test.py b/scripts/appsync/test.py
+index b3fc631b..b27d39c1 100644
+--- a/scripts/appsync/test.py
++++ b/scripts/appsync/test.py
+@@ -141,12 +141,29 @@ def signing_tests(work):
+         build.run('codesign', '--remove-signature', unsigned / name)
+     for resource in unsigned.glob('**/_CodeSignature'):
+         shutil.rmtree(resource)
+-    build.run(harness, unsigned, 'repair')
++    # Unsigned bundles lack application-identifier, so pre-validation repair signs
++    # them with 4K pages + synthesized application-identifier before Call 1.
++    build.run(harness, unsigned, 'valid')
+     for name in binaries:
+         build.run('codesign', '--verify', '--strict', unsigned / name)
++        disp = build.run('codesign', '-d', '--verbose=4', unsigned / name, capture=True).stderr
++        assert 'Page size=4096' in disp, disp
+     # Each nested bundle needs its own resource seal; installd validates them one by one.
+     for name in nested:
+         build.run('codesign', '--verify', '--strict', unsigned / name)
++    assert build.entitlements(unsigned / 'Main') == {
++        'application-identifier': 'UNIXNU0000.org.unixnu.fixture',
++        'com.apple.developer.team-identifier': 'UNIXNU0000',
++    }
++    assert build.entitlements(unsigned / 'PlugIns/Widget.appex/Widget') == {
++        'application-identifier': 'UNIXNU0000.org.unixnu.fixture.widget',
++        'com.apple.developer.team-identifier': 'UNIXNU0000',
++    }
++    assert build.entitlements(unsigned / 'Extensions/Capture.appex/Capture') == {
++        'application-identifier': 'UNIXNU0000.org.unixnu.fixture.capture',
++        'com.apple.developer.team-identifier': 'UNIXNU0000',
++    }
++    assert build.entitlements(unsigned / 'Frameworks/Kit.framework/Kit') == {}
+ 
+     # installd calls the library repeatedly in one process. A failed command
+     # (ldid's exit) must return to the caller, and later calls must still sign.
+@@ -185,9 +202,83 @@ def signing_tests(work):
+     fat = work / 'fat'
+     build.run('xcrun', 'lipo', '-create', universal / 'Main', arm64e, '-output', fat)
+     shutil.copyfile(fat, universal / 'Main')
+-    build.run(harness, universal, 'repair')
++    build.run(harness, universal, 'valid')
+     for arch in ('arm64', 'arm64e'):
+         build.run('codesign', '--verify', '--strict', '-a', arch, universal / 'Main')
++    assert build.entitlements(universal / 'Main')['application-identifier'] == 'UNIXNU0000.org.unixnu.fixture'
++
++    # Ad-hoc signed user bundle carrying only application-groups (omitting application-identifier):
++    # passes native CodeDirectory verification on its own, yet fails installd with
++    # MIInstallerErrorDomain Code=63 unless application-identifier is synthesized.
++    missing_appid = work / 'MissingAppID.app'
++    shutil.copytree(base, missing_appid)
++    groups_ent = {'com.apple.security.application-groups': ['group.org.unixnu.fixture']}
++    groups_plist = work / 'groups-only.plist'
++    groups_plist.write_bytes(plistlib.dumps(groups_ent))
++    build.run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--digest-algorithm', 'sha256',
++              '--identifier', 'org.unixnu.fixture', '--entitlements', groups_plist, missing_appid / 'Main')
++    build.run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--digest-algorithm', 'sha256',
++              '--identifier', 'org.unixnu.fixture.kit', missing_appid / 'Frameworks/Kit.framework/Kit')
++    build.run(signing_tool, '-Hsha256', '-M', '-S', missing_appid)
++    build.run('codesign', '--verify', '--strict', '--deep', missing_appid)
++    assert 'application-identifier' not in build.entitlements(missing_appid / 'Main')
++    build.run(harness, missing_appid, 'valid')
++    build.run('codesign', '--verify', '--strict', '--deep', missing_appid)
++    assert build.entitlements(missing_appid / 'Main') == {
++        'com.apple.security.application-groups': ['group.org.unixnu.fixture'],
++        'com.apple.developer.team-identifier': 'UNIXNU0000',
++        'application-identifier': 'UNIXNU0000.org.unixnu.fixture',
++    }
++    assert build.entitlements(missing_appid / 'Frameworks/Kit.framework/Kit') == {}
++    disp = build.run('codesign', '-d', '--verbose=4', missing_appid / 'Main', capture=True).stderr
++    assert 'Page size=4096' in disp and 'Signature=adhoc' in disp, disp
++
++    # Ad-hoc signed user bundle with zero embedded entitlements.
++    zero_ent = work / 'ZeroEnt.app'
++    shutil.copytree(base, zero_ent)
++    build.run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--digest-algorithm', 'sha256',
++              '--identifier', 'org.unixnu.fixture', zero_ent / 'Main')
++    build.run(signing_tool, '-Hsha256', '-M', '-S', zero_ent)
++    assert build.entitlements(zero_ent / 'Main') == {}
++    build.run(harness, zero_ent, 'valid')
++    build.run('codesign', '--verify', '--strict', '--deep', zero_ent)
++    assert build.entitlements(zero_ent / 'Main') == {
++        'application-identifier': 'UNIXNU0000.org.unixnu.fixture',
++        'com.apple.developer.team-identifier': 'UNIXNU0000',
++    }
++    disp = build.run('codesign', '-d', '--verbose=4', zero_ent / 'Main', capture=True).stderr
++    assert 'Page size=4096' in disp, disp
++
++    # Nested .appex missing application-identifier while parent .app already has one:
++    # parent preserves its existing application-identifier; PlugIns/Widget.appex reuses
++    # its existing team ID + preserves application-groups; Extensions/Capture.appex gets UNIXNU0000.
++    nested_missing = work / 'NestedMissingAppID.app'
++    shutil.copytree(base, nested_missing)
++    widget_ent_plist = work / 'widget-team-only.plist'
++    widget_ent_plist.write_bytes(plistlib.dumps({
++        'com.apple.developer.team-identifier': 'KEEPTEAM01',
++        'com.apple.security.application-groups': ['group.org.unixnu.widget'],
++    }))
++    build.run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--digest-algorithm', 'sha256',
++              '--identifier', 'org.unixnu.fixture.widget', '--entitlements', widget_ent_plist,
++              nested_missing / 'PlugIns/Widget.appex/Widget')
++    build.run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--digest-algorithm', 'sha256',
++              '--identifier', 'org.unixnu.fixture.capture',
++              nested_missing / 'Extensions/Capture.appex/Capture')
++    build.run(signing_tool, '-Hsha256', '-M', '-S', nested_missing)
++    build.run('codesign', '--verify', '--strict', '--deep', nested_missing)
++    build.run(harness, nested_missing, 'valid')
++    build.run('codesign', '--verify', '--strict', '--deep', nested_missing)
++    assert build.entitlements(nested_missing / 'Main') == entitlements
++    assert build.entitlements(nested_missing / 'PlugIns/Widget.appex/Widget') == {
++        'com.apple.developer.team-identifier': 'KEEPTEAM01',
++        'com.apple.security.application-groups': ['group.org.unixnu.widget'],
++        'application-identifier': 'KEEPTEAM01.org.unixnu.fixture.widget',
++    }
++    assert build.entitlements(nested_missing / 'Extensions/Capture.appex/Capture') == {
++        'com.apple.developer.team-identifier': 'UNIXNU0000',
++        'application-identifier': 'UNIXNU0000.org.unixnu.fixture.capture',
++    }
+ 
+     openssl = '/opt/homebrew/opt/openssl@3/bin/openssl'
+     for name, days in [('FakeIdentity', '365'), ('Expired', '-1')]:
+@@ -235,7 +326,31 @@ def signing_tests(work):
+     before = build.sha(encrypted / 'Main')
+     build.run(harness, encrypted, 'reject')
+     assert build.sha(encrypted / 'Main') == before
+-    print('PASS: unsigned/fat/nested code, fake/expired identities, resource/profile repair, entitlement preservation, encrypted and escaping-symlink rejection')
++
++    # Encrypted binary that also omits application-identifier must still be rejected untouched.
++    encrypted_no_appid = work / 'EncryptedNoAppID.app'
++    shutil.copytree(zero_ent, encrypted_no_appid)
++    build.run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--digest-algorithm', 'sha256',
++              '--identifier', 'org.unixnu.fixture', encrypted_no_appid / 'Main')
++    code2 = bytearray((encrypted_no_appid / 'Main').read_bytes())
++    count2, size2 = struct.unpack_from('<II', code2, 16)
++    at2 = 32
++    for _ in range(count2):
++        command, length = struct.unpack_from('<II', code2, at2)
++        if command == 0x2c:
++            struct.pack_into('<I', code2, at2 + 16, 1)
++            break
++        at2 += length
++    else:
++        at2 = 32 + size2
++        assert code2[at2:at2+24] == bytes(24)
++        code2[at2:at2+24] = struct.pack('<6I', 0x2c, 24, 0, 0, 1, 0)
++        struct.pack_into('<II', code2, 16, count2 + 1, size2 + 24)
++    (encrypted_no_appid / 'Main').write_bytes(code2)
++    before2 = build.sha(encrypted_no_appid / 'Main')
++    build.run(harness, encrypted_no_appid, 'reject')
++    assert build.sha(encrypted_no_appid / 'Main') == before2
++    print('PASS: unsigned/fat/nested/missing-appid/zero-entitlement code, fake/expired identities, resource/profile repair, entitlement preservation & synthesis, encrypted and escaping-symlink rejection')
+ 
+ 
+ def target_tests(os_root, output, os_image=None):
+diff --git a/scripts/build-boot-runtime.py b/scripts/build-boot-runtime.py
+index 159297b7..f0b60deb 100644
+--- a/scripts/build-boot-runtime.py
++++ b/scripts/build-boot-runtime.py
+@@ -297,6 +297,40 @@ ICON_CACHE_FUNCTION = r"""restart_icon_services() {
+     done
+ }
+ 
++icon_cache_identity() (
++    build_file=$1
++    snap=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/.gpu-build.XXXXXXXX") || exit 1
++    trap '/bin/rm -f "$snap"' EXIT
++    /bin/cat -- "$build_file" > "$snap" || exit 1
++    # Validate strict RFC 8259 UTF-8 single JSON object via JavaScriptCore
++    # (rejects NaN, +1, 1., .2, 01, trailing commas, raw NUL, bad UTF-8, UTF-16),
++    # while allowing valid \u0000 and 1e400; then canonicalize with jq -ceS -s.
++    /usr/bin/osascript -l JavaScript -e '
++        ObjC.import("Foundation");
++        function run(argv) {
++            var d = $.NSData.dataWithContentsOfFile(argv[0]);
++            if (d.isNil()) throw new Error("read failed");
++            var s = $.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding);
++            if (s.isNil()) throw new Error("invalid utf8");
++            var raw = ObjC.unwrap(s);
++            if (raw.indexOf("\0") !== -1) throw new Error("raw nul");
++            var o = JSON.parse(raw);
++            if (o === null || typeof o !== "object" || Array.isArray(o)) throw new Error("not object");
++        }
++    ' -- "$snap" >/dev/null 2>&1 || exit 1
++    canonical=$(/usr/bin/jq -ceS '
++        if length != 1 or (.[0] | type) != "object" then error("expected single JSON object") else .[0] end
++        | . as $o
++        | ["driver","driver_rev","mesa_compiler_commit","build_mode","target","air_cache_tar_sha256"] as $keys
++        | if ($keys | any(. as $k | $o | has($k)))
++          then reduce $keys[] as $k ({}; if ($o | has($k)) then . + {($k): $o[$k]} else . end)
++          else $o
++          end
++    ' -s -- "$snap" 2>/dev/null) || exit 1
++    [ -n "$canonical" ] || exit 1
++    printf '%s\n' "$canonical" | /usr/bin/shasum -a 256
++)
++
+ clear_stale_icon_caches() (
+     root=$1
+     build="$root/System/Library/Extensions/NativeAdrenoMetal.bundle/Contents/Resources/gpu-build.json"
+@@ -304,7 +338,7 @@ clear_stale_icon_caches() (
+     state="$root/private/var/db/unixnu"
+     marker="$state/icon-cache-build"
+     [ -f "$build" ] || exit 0
+-    identity=$(/usr/bin/shasum -a 256 < "$build") || exit 1
++    identity=$(icon_cache_identity "$build") || exit 1
+     [ "$identity" != "$(/bin/cat "$marker" 2>/dev/null)" ] || exit 0
+     [ ! -d "$marker" ] || exit 1
+     /bin/mkdir -p "$state" || exit 1
+diff --git a/scripts/build-native-metal-plugin.py b/scripts/build-native-metal-plugin.py
+index b42dc8be..136304ff 100755
+--- a/scripts/build-native-metal-plugin.py
++++ b/scripts/build-native-metal-plugin.py
+@@ -1024,6 +1024,8 @@ def build_bundle(source: Path, out_bundle: Path, mesa_arm64e: Path, mesa_src: Pa
+     driver_rev = 'unknown'
+     if (source / '.git').exists():
+         driver_rev = capture(['git', '-C', source, 'rev-parse', 'HEAD'])
++        if capture(['git', '-C', source, 'status', '--porcelain', '--untracked-files=no']):
++            driver_rev += '-dirty'
+     elif (source / '.driver-rev').is_file():
+         driver_rev = (source / '.driver-rev').read_text().strip()
+ 
+diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
+index f7df52f8..6d48ae82 100644
+--- a/scripts/data/adreno-compiler-inputs.json
++++ b/scripts/data/adreno-compiler-inputs.json
+@@ -83,7 +83,12 @@
+     "patches/mesa/turnip-darwin-fence-watcher-qos.patch",
+     "patches/mesa/ir3-fuse-subgroup-reduce-clusters.patch",
+     "patches/mesa/ir3-opt-hoist-simplify-imul.patch",
+-    "patches/mesa/ir3-dedup-preamble-slots.patch"
++    "patches/mesa/ir3-dedup-preamble-slots.patch",
++    "patches/mesa/turnip-skip-dynamic-desc-copy-static-binds.patch",
++    "patches/mesa/turnip-lrz-disable-write-on-fs-input-attachments.patch",
++    "patches/mesa/turnip-check-null-variant-shader-create.patch",
++    "patches/mesa/turnip-unref-cached-shaders-on-compile-fail.patch",
++    "patches/mesa/turnip-check-null-nir-compute-pipeline.patch"
+   ],
+   "integer_fma_reference": {
+     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",
+diff --git a/scripts/touch-coalesce/TouchCoalesce.hpp b/scripts/touch-coalesce/TouchCoalesce.hpp
+new file mode 100644
+index 00000000..a53563c6
+--- /dev/null
++++ b/scripts/touch-coalesce/TouchCoalesce.hpp
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Generic HID digitizer report coalescing filter.
++//
++// High-rate touch controllers (e.g. 240-480 Hz) can starve compositors that run
++// gesture recognition and rendering on a single thread. This filter:
++//   1. Delivers contact-set changes (down, lift, ID/state change) immediately.
++//   2. Drops stationary jitter within `deadband` coordinate units of the last
++//      delivered report.
++//   3. Rate-limits pure movement reports to `rateHz` (0 = unlimited), retaining
++//      only the newest held frame until the interval elapses.
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++template <size_t ReportBytes, size_t SlotOffset = 1, size_t SlotStride = 6,
++          size_t CountOffset = ReportBytes - 1>
++struct TouchCoalesce {
++    static_assert(ReportBytes > CountOffset, "CountOffset out of range");
++    static_assert(SlotStride >= 6, "SlotStride must hold flags, id, x(u16), y(u16)");
++
++    enum Action { Drop, Deliver, Hold };
++
++    struct Stats {
++        uint64_t frames;
++        uint64_t delivered;
++        uint64_t stillDropped;
++        uint64_t held;
++        uint64_t flushed;
++        uint64_t contactChanges;
++    };
++
++    uint8_t sent[ReportBytes] = {};
++    uint8_t held[ReportBytes] = {};
++    bool haveSent = false;
++    bool haveHeld = false;
++    uint64_t lastNs = 0;
++    uint64_t holdNs = 0;
++
++    static void bump(volatile uint64_t *slot) {
++        if (slot) {
++            __atomic_add_fetch(slot, 1ull, __ATOMIC_RELAXED);
++        }
++    }
++
++    static bool sameContacts(const uint8_t *a, const uint8_t *b) {
++        const uint8_t count = a[CountOffset];
++        if (count != b[CountOffset]) {
++            return false;
++        }
++        if (SlotOffset + size_t(count) * SlotStride > ReportBytes) {
++            return false;
++        }
++        for (size_t i = 0; i < count; ++i) {
++            const size_t at = SlotOffset + i * SlotStride;
++            if (a[at] != b[at] || a[at + 1] != b[at + 1]) {
++                return false;
++            }
++        }
++        return true;
++    }
++
++    static unsigned maxDistance(const uint8_t *a, const uint8_t *b) {
++        const uint8_t count = a[CountOffset];
++        unsigned most = 0;
++        for (size_t i = 0; i < count; ++i) {
++            for (size_t axis = 0; axis < 2; ++axis) {
++                const size_t at = SlotOffset + 2 + i * SlotStride + 2 * axis;
++                const unsigned u = unsigned(a[at]) | (unsigned(a[at + 1]) << 8);
++                const unsigned v = unsigned(b[at]) | (unsigned(b[at + 1]) << 8);
++                const unsigned d = u > v ? u - v : v - u;
++                if (d > most) {
++                    most = d;
++                }
++            }
++        }
++        return most;
++    }
++
++    static uint64_t intervalNs(unsigned rateHz) {
++        return rateHz ? 1000000000ull / rateHz : 0;
++    }
++
++    void remember(const uint8_t *report, uint64_t nowNs, Stats *stats) {
++        for (size_t i = 0; i < ReportBytes; ++i) {
++            sent[i] = report[i];
++        }
++        haveSent = true;
++        haveHeld = false;
++        lastNs = nowNs;
++        if (stats) {
++            bump(&stats->delivered);
++        }
++    }
++
++    void reset() {
++        haveSent = false;
++        haveHeld = false;
++    }
++
++    Action offer(const uint8_t *report, uint64_t nowNs, unsigned rateHz,
++                 unsigned deadband, Stats *stats = nullptr) {
++        if (stats) {
++            bump(&stats->frames);
++        }
++        if (!haveSent || !sameContacts(report, sent)) {
++            if (stats) {
++                bump(&stats->contactChanges);
++            }
++            remember(report, nowNs, stats);
++            return Deliver;
++        }
++        if (maxDistance(report, sent) <= deadband) {
++            haveHeld = false;
++            if (stats) {
++                bump(&stats->stillDropped);
++            }
++            return Drop;
++        }
++        const uint64_t step = intervalNs(rateHz);
++        if (!step || nowNs - lastNs >= step) {
++            remember(report, nowNs, stats);
++            return Deliver;
++        }
++        for (size_t i = 0; i < ReportBytes; ++i) {
++            held[i] = report[i];
++        }
++        haveHeld = true;
++        holdNs = lastNs + step;
++        if (stats) {
++            bump(&stats->held);
++        }
++        return Hold;
++    }
++
++    // Deliver the newest held movement frame once its interval elapses, even if
++    // the controller stops sending reports.
++    bool flush(uint64_t nowNs, unsigned rateHz, uint8_t (&out)[ReportBytes],
++               Stats *stats = nullptr) {
++        const uint64_t step = intervalNs(rateHz);
++        if (!haveHeld || (step && nowNs - lastNs < step)) {
++            return false;
++        }
++        for (size_t i = 0; i < ReportBytes; ++i) {
++            out[i] = held[i];
++        }
++        remember(held, nowNs, stats);
++        if (stats) {
++            bump(&stats->flushed);
++        }
++        return true;
++    }
++
++    uint64_t dueNs() const {
++        return haveHeld ? holdNs : 0;
++    }
++};
+diff --git a/tests/build/test_icon_cache_job.py b/tests/build/test_icon_cache_job.py
+index b3f9c47a..d1b117aa 100644
+--- a/tests/build/test_icon_cache_job.py
++++ b/tests/build/test_icon_cache_job.py
+@@ -187,5 +187,149 @@ class IconCacheJob(unittest.TestCase):
+         self.assertEqual(res_one.returncode, 0, f'stderr={res_one.stderr!r}')
+         self.assertTrue((self.root / STAMP).read_text().strip())
+ 
++    def test_ignores_unstable_binary_hash_and_reordering_but_invalidates_semantic_fields(self):
++        import json
++        base = {
++            'driver': 'NativeAdrenoMetalV2',
++            'driver_rev': '2fae0f52b038b81b7ad6a103e4c556c476a483f9',
++            'mesa_compiler_commit': '85fda3b36405bcaea8bffc64aa4f2651dc90770d',
++            'build_mode': 'release',
++            'target': 'macos27',
++            'air_cache_tar_sha256': 'adf04fdd4ef1a8d402f61f2d3a5e272bde2a32611b59a082dcbee6b6290da99a',
++            'unsigned_executable_sha256': 'd8340299' + '0' * 56,
++        }
++        self.stores()
++        self.build(json.dumps(base, indent=2) + '\n')
++        self.assertEqual(self.clear(), 0)
++        stamp1 = (self.root / STAMP).read_text().strip()
++
++        # Rebuilt binary hash + key order + whitespace change must NOT clear stores or rewrite stamp.
++        system, index, user, _, _ = self.stores()
++        reordered = dict(reversed(list(base.items())))
++        reordered['unsigned_executable_sha256'] = 'a3d80a68' + '1' * 56
++        reordered['linked_dylibs'] = ['/usr/lib/libSystem.B.dylib']
++        self.build(json.dumps(reordered))
++        self.assertEqual(self.clear(), 0)
++        self.assertTrue(system.exists() and index.exists() and user.exists())
++        self.assertEqual((self.root / STAMP).read_text().strip(), stamp1)
++
++        # Changing any semantic field (including -dirty on driver_rev) MUST clear stores and update stamp.
++        for key, value in [
++            ('driver', 'NativeAdrenoMetalV3'),
++            ('driver_rev', base['driver_rev'] + '-dirty'),
++            ('mesa_compiler_commit', 'deadbeef' + '0' * 32),
++            ('build_mode', 'debug'),
++            ('target', 'ipados27'),
++            ('air_cache_tar_sha256', 'cafebabe' + '0' * 56),
++        ]:
++            system, index, user, _, _ = self.stores()
++            changed = dict(base)
++            changed[key] = value
++            self.build(json.dumps(changed))
++            self.assertEqual(self.clear(), 0, key)
++            self.assertFalse(system.exists() or index.exists() or user.exists(), key)
++            self.assertNotEqual((self.root / STAMP).read_text().strip(), stamp1, key)
++            # Reset to base so each case compares against stamp1.
++            self.build(json.dumps(base))
++            self.assertEqual(self.clear(), 0, key)
++
++    def test_corrupt_gpu_build_json_fails_closed_without_clearing(self):
++        for label, bad in [
++            ('syntax', '{not-valid-json'),
++            ('empty', ''),
++            ('whitespace', ' \n\t '),
++            ('trailing-comma', '{"driver":"x",}'),
++            ('multi-doc', '{"driver":"x"}{"driver":"y"}'),
++            ('non-object', '["x"]'),
++            ('utf16', b'{"driver":"x"}'.decode('ascii').encode('utf-16')),
++            ('nan', '{"driver":NaN}'),
++            ('leading-zero', '{"driver":01}'),
++            ('embedded-nul', b'{"driver":"x"}\x00{"driver":"y"}'),
++            ('bad-utf8', b'{"driver":"\xff"}'),
++            ('plus-num', '{"driver":+1}'),
++            ('trailing-dot', '{"driver":1.}'),
++            ('leading-dot', '{"driver":.2}'),
++        ]:
++            system, index, user, _, _ = self.stores()
++            path = self.root / BUILD
++            path.parent.mkdir(parents=True, exist_ok=True)
++            if isinstance(bad, bytes):
++                path.write_bytes(bad)
++            else:
++                path.write_text(bad)
++            self.assertNotEqual(self.clear(), 0, label)
++            self.assertTrue(system.exists() and index.exists() and user.exists(), label)
++            self.assertFalse((self.root / STAMP).exists(), label)
++
++        # Valid RFC 8259 JSON with \u0000 and 1e400 MUST succeed.
++        for label, valid in [
++            ('escaped-nul', '{"driver":"x","meta":"\\u0000"}'),
++            ('large-exp', '{"driver":"x","meta":1e400}'),
++        ]:
++            self.build(valid)
++            self.assertEqual(self.clear(), 0, label)
++
++    def test_null_and_typed_semantic_values_distinguished(self):
++        import json
++        unseeded = {
++            'driver': 'NativeAdrenoMetalV2',
++            'driver_rev': '2fae0f52b038b81b7ad6a103e4c556c476a483f9',
++            'mesa_compiler_commit': '85fda3b36405bcaea8bffc64aa4f2651dc90770d',
++            'build_mode': 'release',
++            'target': 'macos27',
++            'air_cache_tar_sha256': None,
++            'unsigned_executable_sha256': '1' * 64,
++        }
++        # Valid JSON containing null must succeed.
++        self.stores()
++        self.build(json.dumps(unseeded))
++        self.assertEqual(self.clear(), 0)
++        stamps = {'null': (self.root / STAMP).read_text().strip()}
++        for label, val in [
++            ('missing', ...),
++            ('str-null', 'null'),
++            ('str-1', '1'),
++            ('int-1', 1),
++            ('float-1', 1.0),
++            ('float-eps', 1.0000000001),
++            ('bool-true', True),
++            ('str-true', 'true'),
++            ('newline-x', 'x'),
++            ('newline-x-nl', 'x\n'),
++            ('array-1', ['a']),
++            ('dict-a', {'a': 1}),
++        ]:
++            d = dict(unseeded)
++            if val is ...:
++                d.pop('air_cache_tar_sha256')
++            else:
++                d['air_cache_tar_sha256'] = val
++            self.stores()
++            self.build(json.dumps(d))
++            self.assertEqual(self.clear(), 0, label)
++            st = (self.root / STAMP).read_text().strip()
++            self.assertNotIn(st, stamps.values(), f'{label} collided with {stamps}')
++            stamps[label] = st
++
++        # Nested dict key order produces identical stamp.
++        d1 = dict(unseeded, air_cache_tar_sha256={'a': 1, 'b': 2})
++        d2 = dict(unseeded, air_cache_tar_sha256={'b': 2, 'a': 1})
++        self.build(json.dumps(d1))
++        self.assertEqual(self.clear(), 0)
++        s1 = (self.root / STAMP).read_text().strip()
++        self.build(json.dumps(d2))
++        self.assertEqual(self.clear(), 0)
++        self.assertEqual((self.root / STAMP).read_text().strip(), s1)
++
++        # Cross-field newline injection must NOT collide.
++        c1 = {'driver': 'x', 'driver_rev': '1', 'mesa_compiler_commit': 'y\ndriver_rev=string:z\nmesa_compiler_commit=string:t'}
++        c2 = {'driver': 'x\ndriver_rev=integer:1\nmesa_compiler_commit=string:y', 'driver_rev': 'z', 'mesa_compiler_commit': 't'}
++        self.build(json.dumps(c1))
++        self.assertEqual(self.clear(), 0)
++        sc1 = (self.root / STAMP).read_text().strip()
++        self.build(json.dumps(c2))
++        self.assertEqual(self.clear(), 0)
++        self.assertNotEqual((self.root / STAMP).read_text().strip(), sc1)
++
+ if __name__ == '__main__':
+     unittest.main()
+diff --git a/tests/build/test_touch_coalesce.cpp b/tests/build/test_touch_coalesce.cpp
+new file mode 100644
+index 00000000..ce7da4fb
+--- /dev/null
++++ b/tests/build/test_touch_coalesce.cpp
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++#include "TouchCoalesce.hpp"
++
++static constexpr size_t kReportBytes = 62;
++using Coalescer = TouchCoalesce<kReportBytes>;
++
++static void makeReport(uint8_t (&r)[kReportBytes], unsigned n, const unsigned *ids,
++                       const unsigned *state, const unsigned *x, const unsigned *y) {
++    std::memset(r, 0, sizeof(r));
++    r[0] = 0x1c;
++    for (unsigned i = 0; i < n; ++i) {
++        uint8_t *s = r + 1 + 6 * i;
++        s[0] = static_cast<uint8_t>(state[i]);
++        s[1] = static_cast<uint8_t>(ids[i]);
++        s[2] = static_cast<uint8_t>(x[i]);
++        s[3] = static_cast<uint8_t>(x[i] >> 8);
++        s[4] = static_cast<uint8_t>(y[i]);
++        s[5] = static_cast<uint8_t>(y[i] >> 8);
++    }
++    r[kReportBytes - 1] = static_cast<uint8_t>(n);
++}
++
++static void oneFinger(uint8_t (&r)[kReportBytes], unsigned x, unsigned y, unsigned state = 7) {
++    const unsigned id = 1;
++    makeReport(r, 1, &id, &state, &x, &y);
++}
++
++int main() {
++    Coalescer::Stats stats{};
++    const uint64_t ms = 1000000ull;
++
++    {   // Touch down delivered immediately; jitter within deadband dropped.
++        Coalescer c;
++        uint8_t r[kReportBytes];
++        oneFinger(r, 1000, 500);
++        assert(c.offer(r, 0, 120, 1, &stats) == Coalescer::Deliver);
++        assert(c.offer(r, 2 * ms, 120, 1, &stats) == Coalescer::Drop);
++        oneFinger(r, 1001, 499);
++        assert(c.offer(r, 4 * ms, 120, 1, &stats) == Coalescer::Drop);
++        oneFinger(r, 1000, 500);
++        assert(c.offer(r, 5 * ms, 120, 0, &stats) == Coalescer::Drop);
++    }
++    {   // Moves rate-limited to 120 Hz; newest held frame flushed when due.
++        Coalescer c;
++        uint8_t r[kReportBytes], out[kReportBytes];
++        oneFinger(r, 100, 100);
++        assert(c.offer(r, 0, 120, 1, &stats) == Coalescer::Deliver);
++        oneFinger(r, 110, 100);
++        assert(c.offer(r, 2 * ms, 120, 1, &stats) == Coalescer::Hold);
++        oneFinger(r, 120, 100);
++        assert(c.offer(r, 4 * ms, 120, 1, &stats) == Coalescer::Hold);
++        assert(c.dueNs() == 1000000000ull / 120);
++        assert(!c.flush(8 * ms, 120, out, &stats));
++        assert(c.flush(9 * ms, 120, out, &stats) && out[3] == 120 && !c.dueNs());
++        oneFinger(r, 130, 100);
++        assert(c.offer(r, 10 * ms, 120, 1, &stats) == Coalescer::Hold);
++        oneFinger(r, 140, 100);
++        assert(c.offer(r, 18 * ms, 120, 1, &stats) == Coalescer::Deliver);
++        oneFinger(r, 150, 100);
++        assert(c.offer(r, 18 * ms + 1, 0, 1, &stats) == Coalescer::Deliver);
++    }
++    {   // Lift supersedes held move and is delivered immediately.
++        Coalescer c;
++        uint8_t r[kReportBytes];
++        oneFinger(r, 100, 100);
++        c.offer(r, 0, 120, 1, &stats);
++        oneFinger(r, 140, 100);
++        assert(c.offer(r, 1 * ms, 120, 1, &stats) == Coalescer::Hold);
++        oneFinger(r, 140, 100, 4);
++        assert(c.offer(r, 2 * ms, 120, 1, &stats) == Coalescer::Deliver && !c.dueNs());
++    }
++    {   // Second finger is a contact change; moving back inside deadband clears held frame.
++        Coalescer c;
++        uint8_t r[kReportBytes];
++        oneFinger(r, 100, 100);
++        c.offer(r, 0, 120, 2, &stats);
++        const unsigned ids[2] = {1, 2}, st[2] = {7, 7}, x[2] = {100, 900}, y[2] = {100, 400};
++        makeReport(r, 2, ids, st, x, y);
++        assert(c.offer(r, 1 * ms, 120, 2, &stats) == Coalescer::Deliver);
++        const unsigned x2[2] = {100, 910};
++        makeReport(r, 2, ids, st, x2, y);
++        assert(c.offer(r, 2 * ms, 120, 2, &stats) == Coalescer::Hold);
++        makeReport(r, 2, ids, st, x, y);
++        assert(c.offer(r, 3 * ms, 120, 2, &stats) == Coalescer::Drop && !c.dueNs());
++        c.reset();
++        assert(c.offer(r, 4 * ms, 120, 2, &stats) == Coalescer::Deliver);
++    }
++    {   // 464 Hz swipe capped at 120 Hz.
++        Coalescer c;
++        uint8_t r[kReportBytes], out[kReportBytes];
++        unsigned delivered = 0;
++        uint64_t last = 0;
++        bool first = true;
++        for (unsigned i = 0; i < 464; ++i) {
++            const uint64_t now = i * (1000000000ull / 464);
++            oneFinger(r, 100 + i * 3, 900);
++            bool sent = c.offer(r, now, 120, 1, &stats) == Coalescer::Deliver ||
++                        c.flush(now, 120, out, &stats);
++            if (sent) {
++                assert(first || now - last >= 1000000000ull / 120);
++                first = false;
++                last = now;
++                ++delivered;
++            }
++        }
++        assert(delivered >= 110 && delivered <= 121);
++        std::printf("PASS 464 Hz swipe -> %u reports at 120 Hz cap\n", delivered);
++    }
++
++    assert(stats.frames && stats.delivered && stats.stillDropped &&
++           stats.held && stats.flushed && stats.contactChanges);
++    std::puts("PASS TouchCoalesce: all cases passed");
++    return 0;
++}

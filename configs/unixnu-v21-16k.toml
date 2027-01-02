@@ -1,0 +1,39 @@
+# Xiaomi Pad 6S Pro (sheng, 16GB + 1TB, Native 16K v21)
+# Golden sleep/power-button combo: platform-sleep=1 platform-sleep-psci=0 disp-standby=0 (overrides PE_builtin_boot_args).
+# Includes permanent BootReset SDAM48 fastboot fix, FEAT_TLBIRANGE (#419), AppleSmartBatteryPack/Bank (#409),
+# USB Audio prelink + xHCI slot 390 (#415 + QcomDwc3 #10), opt-in hysteresis charge limiter (#416) + 3-fw 120W battmgr (#385),
+# NativeMetal ad9c3c7+ (#119/#163/#164/#156/#178/#179), GopFramebuffer #37, Ath12kWifi #35/#36, QcomIris #6/#7/#8,
+# ShengUfs #26/#29/#30 (macos primary), UniXNU #460/#464/#465/#479/#480/#482/#486, 34-daemon vmm-hide, Finder HiDPI fix.
+version = 1
+[boot]
+timeout = 0
+default = "xnu"
+[kits]
+autoload = false
+[[entry]]
+id = "xnu"
+title = "Boot"
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "platform-sleep=1 platform-sleep-psci=0 disp-standby=0 lite=1 thermal=1 thermal-level=1 awdl=1 sched-daemon-ecore=1 acm_fastsim=1 aks-sls=3 enable-jobs=com.openssh.sshd vm_compression_limit=163840 kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-phase=4 offline-key-events=1 aks=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 touch-split=1 buttons=1 keyboard=1 log=1 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 data-persist=2 backlight=1 cpufreq=4 dpu-scanout=2 no-lc=1 vsync=120 vsync-fixed=1 usb=1 adsp=2 audio=4 wifi=5 apfs-boot-shim=1 ethernet=1 bluetooth=1 fb-half=2 gpu-power=9 gpu-metal=1 fb-gpu=1 fb-bgra=1 gpu-dcvs=1 gpu-addon=1 timebase-hz=24000000 ca-triple-buffer=1 uefi-watchdog=1 ci-mps=0"
+[[entry]]
+id = "install"
+title = "Initialize macOS Data and boot"
+confirm = "Erase macOS Data and initialize it from this installation seed?"
+confirm_titles = ["Initialize Data and boot"]
+confirm_args = ["data-reset=1"]
+type = "xnu"
+path = "Payloads/kernel.macho"
+initrd = "Payloads/scratch-data.img"
+args = "platform-sleep=1 platform-sleep-psci=0 disp-standby=0 lite=1 thermal=1 thermal-level=1 awdl=1 sched-daemon-ecore=1 acm_fastsim=1 aks-sls=3 enable-jobs=com.openssh.sshd vm_compression_limit=163840 kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 offline-mobile-graphics-load=1 offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-phase=4 offline-key-events=1 aks=1 offline-hid-input=1 offline-hid-home=1 touch=4 touch-hid=1 touch-split=1 buttons=1 keyboard=1 log=1 smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 data-persist=2 backlight=1 cpufreq=4 dpu-scanout=2 no-lc=1 vsync=120 vsync-fixed=1 usb=1 adsp=2 audio=4 wifi=5 apfs-boot-shim=1 ethernet=1 bluetooth=1 fb-half=2 gpu-power=9 gpu-metal=1 fb-gpu=1 fb-bgra=1 gpu-dcvs=1 gpu-addon=1 timebase-hz=24000000 ca-triple-buffer=1 uefi-watchdog=1 ci-mps=0"
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"
+[[entry]]
+id = "shutdown"
+title = "Power off"
+type = "action"
+action = "shutdown"

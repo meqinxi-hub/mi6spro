@@ -1,13 +1,13 @@
-# 刷入、测试与升级恢复指南（`v20` · HyperOS 4 `OS4.0.4.0`）
+# 刷入、测试与升级恢复指南（`v21` · HyperOS 4 `OS4.0.4.0`）
 
 ---
 
 ## 一、正式刷入与分区说明
 
-> **HyperOS 4 (`OS4.0.4.0.XNXCNXM`) 槽位提示**：OTA 升完澎湃 OS 4 后设备默认处于 **`_b` 槽**。请先用 `fastboot getvar current-slot` 确认当前活跃槽位，**将双系统镜像刷到当前活跃槽（示例为 `boot_b`），直进 macOS 兜底镜像刷到非活跃槽（示例为 `boot_a`）**。
+> **HyperOS 4 (`OS4.0.4.0.XNXCNXM`) 槽位提示**：OTA 升完澎湃 OS 4 后设备默认处于 **`_b` 槽**。请先确认当前活跃槽位，**将双系统镜像刷到当前活跃槽（示例为 `boot_b`），直进 macOS 兜底镜像刷到非活跃槽（示例为 `boot_a`）**。
 
-- **`boot_b`（活跃槽）**：包含黄金树中文 `kShimC4` 图形双系统启动器（`macOS` 默认 10 秒 + `Android OS4.0.4.0` + `重启` + `关机`）与静音无缝 UEFI。
-- **`boot_a`（备槽兜底）**：独立静音直启 macOS `v20` 镜像（不经过 `kShimC4` 外层菜单）。
+- **`boot_b`（活跃槽）**：包含黄金树中文 `kShimC4` 图形双系统启动器（`macOS` 默认 10 秒 + `Android OS4.0.4.0` + `重启` + `关机`）与 **v21 静音加速白苹果 UEFI**（0s BDS 提速 + 居中纯白苹果 Logo）。
+- **`boot_a`（备槽兜底）**：独立静音白苹果直启 macOS `v21` 镜像（不经过 `kShimC4` 外层菜单）。
 - 刷写这两个分区**不会改动** 512 GB 的 `macos` 分区、Android `userdata` 或 `gpt` 分区表。
 
 ### 1. 校验与刷写命令
@@ -17,22 +17,24 @@
 fastboot devices
 
 # 正式刷入（注意：若当前已在 b 槽，不要重复执行 fastboot set_active b！）
-fastboot flash boot_b boot_b-dualboot-OS4.0.4.0-v20.img
-fastboot flash boot_a sheng-huanmeng-16g-455g-v20.img
+fastboot flash boot_b boot_b-dualboot-OS4.0.4.0-v21.img
+fastboot flash boot_a sheng-huanmeng-16g-455g-v21.img
 fastboot reboot
 ```
 
-> **防重启掉 Fastboot 关键提醒**：若曾执行过 `fastboot set_active b`，高通 A/B 机制会把 `slot-successful:b` 重置为 `no`；而 macOS 不会写 Android `bootctrl` 成功标记，启动几次后重启就会被 ABL 拦进 Fastboot。**解决办法**：刷完后在黄金树菜单里**先选一次 `Android` 进一次澎湃 OS 4 桌面**，系统会自动把 `slot-successful:b` 永久标为 `yes`，此后无论在 macOS 中怎么重启都会稳稳回到双系统界面。
+> **防重启/关机掉 Fastboot 双重说明**：
+> 1. `v21` 内核已在 `BootReset.c` 永久修复 PMIC `SDAM48` `mode-bootloader` 残留问题（Data 挂载后自动清零，重启/关机再次幂等清零），正常使用下**重启与关机再开机均会直接回到黄金树双系统菜单**。
+> 2. 刷机时仍请**不要对当前已活跃的 `b` 槽重复执行 `fastboot set_active b`**（它会把高通 A/B 槽位的 `slot-successful:b` 重置为 `no`）；如不慎执行过，在双系统菜单进一次澎湃 OS 4 桌面即可永久恢复 `slot-successful:b = yes`。
 
-### 2. `v20` 实机镜像哈希（本地自打包复核）
+### 2. `v21` 实机镜像哈希（本地自打包复核）
 
 | 文件 | 大小（字节） | SHA-256 |
 | :--- | :--- | :--- |
-| `boot_b-dualboot-OS4.0.4.0-v20.img` | `131,784,704` | `160c90eae5f3abbd0ab2f5b48fcc603aa478885c0d2cf7aa8795d08b18761579` |
-| `sheng-huanmeng-16g-455g-v20.img` | `78,561,280` | `2a6589f224310cce5cc28eb27d60e0ac194ca4e4571c248fc14701b06a939ba5` |
+| `boot_b-dualboot-OS4.0.4.0-v21.img` | `131,899,392` | `966ca383605ef502af93cbc6d38806944fa18861c44611afe47babdf15ab4fbe` |
+| `sheng-huanmeng-16g-455g-v21.img` | `78,675,968` | `b67eeae6aa0d16bf7b2e6db129f89f3f79b9f33713f00233366ddcaff8d5d64d` |
 
-> 注意：因为 FAT 卷序列号与文件写入时间戳随打包时间变化，你本地重打出来的 `.img` 整包 SHA256 与上表会不同（内部 `kernel.macho` / `unixnu.toml` 等载荷会一致）。
-> 本仓库按约定不发布 Releases、不上传 `.img` 文件。
+> 注意：因为 FAT 卷序列号与文件写入时间戳随打包时间变化，本地重打的 `.img` 整包 SHA-256 与上表会略有不同（内部 `kernel.macho` / `unixnu.toml` 等载荷会一致）。
+> 本仓库 Git 分支与 Releases 均不上传含设备专属 `VROOTKEY`/UUID 及系统固件的 `.img` 二进制，请按 `docs/BUILD_GUIDE.md` 本地构建。
 
 ---
 

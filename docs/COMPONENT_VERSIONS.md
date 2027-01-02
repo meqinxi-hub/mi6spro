@@ -1,11 +1,33 @@
-# 当前实机在用版本：`v20`（原生 16 KiB · HyperOS 4 `OS4.0.4.0` · 黄金树静音双系统）组件清单
+# 当前实机在用版本：`v21`（原生 16 KiB · HyperOS 4 `OS4.0.4.0` · 黄金树双系统 · 白苹果 0s 秒启）组件清单
 
-> 当前生产/日用主线为 **`v20`**（`2026-12-31` ~ `2027-01-01` 构建并刷入 `boot_b` + `boot_a` 实机验证，详见 `docs/v20-verification.md`、`dualboot/kshimc/README.md` 与 `patches/v20/submodule-pins.json`）。
-> 历史版本（v11 4K、v13、v14、v15、v18.4、v18.5、v18.6-cool、v19）见下文与 `CHANGELOG.md`。
+> 当前生产/日用主线为 **`v21`**（`2027-01-02` 构建并刷入 `boot_b` + `boot_a` 实机验证，详见 `docs/v21-verification.md`、`patches/v21/README.md` 与 `patches/v21/submodule-pins.json`）。
+> 历史版本（v11 4K、v13、v14、v15、v18.4、v18.5、v18.6-cool、v19、v20）见下文与 `CHANGELOG.md`。
 
 ---
 
-## `v20` 核心组件精确版本（2027-01-01）
+## `v21` 核心组件精确版本（2027-01-02）
+
+| 组件 | 精确 Commit / 版本 | 核心更新 |
+| :--- | :--- | :--- |
+| `UniXNU` | `e49f7556` | 合入 `upstream/main` `c2ed8a26`（`#486/#482/#460`）+ `#464/#465` 非缓存页刷线/Normal-NC + `#480` 5 项 Turnip 修复 + `#479` AppSync，pin `ArmCpu`/`GopFramebuffer`/`NativeMetal`/`DarwinBoot` |
+| `UniXNU-sheng` | `c8e61186` | `BootReset.c` 16K 页对齐永久清零 `SDAM48` + `#419` `FEAT_TLBIRANGE` + `#409` `AppleSmartBatteryPack`/`Bank` + `#415` USB Audio 预链接与 xHCI slot 390 + `#416` 可选宽迟滞旁路限流（融合 `#385` 三固件快充）+ 34 进程 `vmm-hide`（1024 B）+ OPPO `#548` Finder 修复 |
+| `DarwinBoot` | `9331c3bf` | 居中 202×240 抗锯齿纯白苹果 Boot Logo RLE（1,886 B）+ 移除右下角绿块 + 切出 MMU 前整帧刷入 PoC 缓存 |
+| `NativeMetal` | `2e598781` | 基于 `origin/main` `ad9c3c7`（`#119/#143/#146/#156/#163/#164/#178/#179/#182/#190`）+ 3 笔本地调优（`ir3_nosalu` VALU/常量分区 + `NMV2AirMemCache` LRU），16 KiB 签名 **CDHash `bdba959e13d99c0974f3f2229d95c4264b918387`**，339 条 `.nmir3` 缓存 |
+| `ArmCpu` | `eac4e926` | 同步 `origin/main`（`#18` 将 `ARMCPU_SPI_SLOTS` 由 24 扩至 64） |
+| `GopFramebuffer` | `4191e033` | 基于 `9c23b50` 合入 `#37`（硬件唤醒防残留 standby 状态） |
+| `ShengUfs` | `a341591e` | 基于 `origin/main` `e66c36f`（`#26/#33`）+ `#29/#30` + 双系统 `"macos"` GPT 分区第一优先级 |
+| `Ath12kWifi` | `08c570cc` | 合入 `#36`（开放热点清旧 WPA）+ `#35`（AWDL HWDP 同步回收 / 冷重启 / MHI M3 与 WoW 恢复），保留 802.1X |
+| `QcomDwc3` | `78096c89` | 基于 `origin/main` `7a21e1b`（`#7`）+ `#10`（xHCI IR2 `isochronousFilterInterrupt` USB 音频与生命周期加固） |
+| `QcomIris` | `7cc880c0` | 基于 `origin/main` `9ed2ac7`（`#7`）+ `#6/#8/#13`（暂停会话保活、HEVC Main10、超时恢复） |
+| `Adreno740` / `AppleKeyStoreState` / `NativeTouchID` / `QcomCamera` | `9bf9160` / `609b1eb` / `2ccaa14` / `96de4b5` | 继承 `v20` 稳定基线 |
+| `kShimC4` 自定义运行时 | 4 MiB（`702300f3...`） | 黄金树中文 4 项极简界面（`dualboot/kshimc/`），固定默认 10 秒启动 `macOS`，1,519 条 `R_AARCH64_RELATIVE` |
+| 静音加速白苹果 UEFI | `v21-uefi-kernel-16k-silent-apple.bin`（`4,926,784` B） | `scripts/patch_uefi_silent.py`（5 处静音 + 第 6 项 `BdsDxe::BdsWait` 3s→0s）+ 202×240 白苹果 `DarwinBoot.efi` + 16GB 内存补丁（`0x2650`） |
+| ADT `/chosen/text-fixups` | `19,532` B（7 条） | 6 条基线 + 第 7 条 `Finder,70cbc8,68f90737,cbffff17`（OPPO `#548`） |
+| 最终 `boot_b` / `boot_a` | `131,899,392` B / `78,675,968` B | SHA256 `966ca383605ef502...` / `b67eeae6aa0d16bf...`（配置 `configs/unixnu-v21-16k.toml`，`args` 987 B） |
+
+---
+
+## 历史版本 `v20` 核心组件精确版本（2027-01-01）
 
 | 组件 | 精确 Commit / 版本 | 核心更新 |
 | :--- | :--- | :--- |

@@ -12,15 +12,17 @@ import argparse
 import pathlib
 import struct
 
-DEFAULT_V18_4_TEXT_FIXUPS = [
+DEFAULT_V21_TEXT_FIXUPS = [
     "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
     "dyld_shared_cache_arm64e.03,6fcd28c,3f270071,3f230071",
     "dyld_shared_cache_arm64e.03,6fcd7b4,400900b4,4a000014",
     "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
     "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
     "dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294",
+    "Finder,70cbc8,68f90737,cbffff17",
 ]
-DEFAULT_V14_TEXT_FIXUPS = DEFAULT_V18_4_TEXT_FIXUPS
+DEFAULT_V18_4_TEXT_FIXUPS = DEFAULT_V21_TEXT_FIXUPS[:6]
+DEFAULT_V14_TEXT_FIXUPS = DEFAULT_V21_TEXT_FIXUPS
 
 
 def parse_node(blob, at):

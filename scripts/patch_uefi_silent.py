@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Patch v12-uefi-kernel-16k.bin for completely silent seamless dual-boot handoff.
+"""Patch UEFI kernel FD for completely silent, zero-delay seamless dual-boot handoff.
 
-Applies 5 surgical binary patches to the UEFI FD (keeping the 16GB RAM patch,
-16K DarwinBoot, and all hardware drivers intact) and validates both inner and
-outer Firmware Volumes recursively with EDK2 VolInfo:
+Applies 6 surgical binary patches to the UEFI FD (keeping the 16GB RAM patch,
+16K Apple-Logo DarwinBoot, and all hardware drivers intact) and validates both
+inner and outer Firmware Volumes recursively with EDK2 VolInfo:
   1. Sec ClearFrameBuffer ZeroMem -> NOP (preserves kShimC4 framebuffer image)
   2. All 46 FrameBufferSerialPortLib::SerialPortWrite loops (1 Sec + 45 DXE) -> skip
      (eliminates left-edge white debug scroll and SetupKeypad console output)
@@ -11,6 +11,8 @@ outer Firmware Volumes recursively with EDK2 VolInfo:
   4. BootLogo.bmp FFS GUID disabled (skips [Si] Project Silicium splash logo)
   5. GraphicsConsoleDxe::OutputString & ClearScreen -> mov x0, #0; ret
      (eliminates centered DARWINBOOT summary text box and screen clear)
+  6. BdsDxe::BdsWait TimeoutRemain (PcdPlatformBootTimeOut=3) -> 0
+     (eliminates 3.0s dead BDS wait and "[Volume Up] Boot Manager" text)
 """
 
 import argparse
@@ -106,6 +108,14 @@ def main() -> None:
         for foff in (0x8F0, 0x13EC):
             pos = gcon_pe + foff
             struct.pack_into("<II", inner, pos, 0xD2800000, 0xD65F03C0)
+
+        # 6. BdsDxe::BdsWait TimeoutRemain (PcdPlatformBootTimeOut=3) -> 0 (shaves 3.0s dead wait)
+        # BdsDxe PE32 at inner+0x2BA8DC, .text va=0x1000 raw=0x400, mov w23, #0x3 at va=0x702c (raw=0x642c)
+        bds_wait_off = 0x2BA8DC + 0x642C
+        assert struct.unpack_from("<I", inner, bds_wait_off)[0] == 0x52800077, (
+            f"Unexpected BdsWait opcode at 0x{bds_wait_off:x}: 0x{struct.unpack_from('<I', inner, bds_wait_off)[0]:08x}"
+        )
+        struct.pack_into("<I", inner, bds_wait_off, 0x52800017)  # mov w23, #0x0
 
         inner_new = Path(tmp) / "inner_new.bin"
         out_lzma = Path(tmp) / "out.lzma"

@@ -15,8 +15,8 @@
    - `vm_compression_limit=163840`（切勿沿用 4K 的 `1048576`）。
    - `ShengUfs/RootLayout.h` 目标分区名必须固定为 `"macos"`（不能改回 `"userdata"`）。
    - `sheng-uefi` 必须保留 `0x2650` 处的 16GB 内存补丁（`0x1400000F`）。
-5. **静音无缝启动 UEFI 必过 `scripts/patch_uefi_silent.py` + 递归 `VolInfo` 校验**
-   - 5 处静音补丁缺一不可：Sec `ClearFrameBuffer` NOP、46 处 `FrameBufferSerialPortLib` 静音、`UniXNUMenuSelect` 直接返回默认项、禁用 `[Si]` `BootLogo.bmp`、`GraphicsConsoleDxe` `OutputString`/`ClearScreen` 返回 `EFI_SUCCESS`。
+5. **静音加速白苹果 UEFI 必过 `scripts/patch_uefi_silent.py` + 递归 `VolInfo` 校验**
+   - 6 处 UEFI 补丁缺一不可：Sec `ClearFrameBuffer` NOP、46 处 `FrameBufferSerialPortLib` 静音、`UniXNUMenuSelect` 直接返回默认项、禁用 `[Si]` `BootLogo.bmp`、`GraphicsConsoleDxe` `OutputString`/`ClearScreen` 返回 `EFI_SUCCESS`、**`BdsDxe::BdsWait` `TimeoutRemain` 3s→0s**（省 3 秒死等）；`DarwinBoot.efi` 内嵌居中纯白苹果 Logo 并移除绿块。
 6. **macOS 下 `clang + ld.lld` 编译 4 MiB `kShimC.bin` 的 3 条死规矩**
    - 链接时**必须去掉 `-static` 并显式传 `-Wl,-shared -Wl,-z,notext`**，校验 `.relas` 含 ~1,519 条 8 字节对齐 `R_AARCH64_RELATIVE`（0 条必进 Fastboot）、`.gots` 为 0 字节。
    - 归档必须用 `llvm-ar --format=gnu`（禁止 macOS BSD `ar`/`ranlib`）。
@@ -24,9 +24,9 @@
 7. **HyperOS 4 (`OS4.0.4.0.XNXCNXM`) 槽位与 120W 快充**
    - 升完 HyperOS 4 后活跃槽位在 **`_b`**，双系统刷 `boot_b`（必须封装对应 `OS4.0.4.0` 原厂内核 `5.15.197`），备槽 `boot_a` 刷直进 macOS 兜底。
    - 内核必须保留 `UniXNU-sheng #385` 三固件 `battmgr` 自适应 + `ShengChargeAuth.host_role_sent` 字段。
-8. **防 macOS 重启掉 Fastboot（`slot-successful:b` 陷阱）**
-   - 若当前已在 `b` 槽，**刷机时不要重复执行 `fastboot set_active b`**（它会把 `slot-successful:b` 重置为 `no`）。
-   - 一旦重置，只需在双系统菜单进一次澎湃 OS 4 桌面即可永久写回 `slot-successful:b = yes`。
+8. **防 macOS 重启/关机掉 Fastboot（PMIC `SDAM48` + `slot-successful:b` 双重防线）**
+   - `v21` 起内核 `BootReset.c` 必须保留 16 KiB 页对齐的 `boot_reset_prepare_sdam()` 与 `BootWatchdogPolicy.c` 挂载后立即清零 `SDAM48`（否则 UEFI `ShengPlatformSecLib` 写入的 `mode-bootloader (2)` 会永久残留，导致重启和关机再开机都进 Fastboot）。
+   - 若当前已在 `b` 槽，**刷机时不要重复执行 `fastboot set_active b`**（它会把 `slot-successful:b` 重置为 `no`）；一旦重置，在双系统菜单进一次澎湃 OS 4 桌面即可永久写回 `slot-successful:b = yes`。
 9. **macOS 纯净桌面启动（防重启后旧软件弹窗）**
    - 停用 `/Library/LaunchAgents/org.unixnu.sheng-session-restorer.plist` 并运行 `scripts/enable_clean_boot.sh` 锁定空 `com.apple.loginwindow.<UUID>.plist`。
 10. **已证实冲突的运行期参数（禁止默认开启）**

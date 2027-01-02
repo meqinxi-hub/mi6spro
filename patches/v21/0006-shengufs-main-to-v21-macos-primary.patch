@@ -1,0 +1,66 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index d5ff2e8..0c09940 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -2342,8 +2342,13 @@ extern "C" int native_ufs_log_open (uint64_t *firstLba, uint64_t *blocks, const
+   else {
+     uint64_t partition = gStoreGeometry.last - gStoreGeometry.first + 1;
+     uint64_t imageBlocks = (gStoreGeometry.imageBytes + 4095) / 4096;
+-    if (reserveBlocks () < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
+-    else if (partition - reserveBlocks () < imageBlocks + 1024) reason = "overlaps the root image";
++    const uint64_t reserve = reserveBlocks ();
++    // Keep every subtraction non-negative: the log/export window must fit in
++    // the partition and the reserve must leave the root image plus its guard.
++    if (reserve < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
++    else if (reserve >= partition) reason = "reserve covers the partition";
++    else if (partition - reserve < imageBlocks + 1024) reason = "overlaps the root image";
++    else if (partition < kLogReserveBlocks + kExportBlocks) reason = "log window outside the partition";
+     else {
+       uint64_t first = gStoreGeometry.last + 1 - kLogReserveBlocks;
+       // One write window covers the export region and the log: [first - kExportBlocks, first + kLogReserveBlocks).
+diff --git a/RootLayout.h b/RootLayout.h
+index 7c36449..ea3eb94 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -115,9 +115,11 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
++  static const char macosName[] = "macos";
+   static const char unixnuName[] = "unixnu";
+   static const char userdataName[] = "userdata";
+-  bool unixnuFound = false, userdataFound = false;
++  bool macosFound = false, unixnuFound = false, userdataFound = false;
++  uint64_t macosFirst = 0, macosLast = 0;
+   uint64_t unixnuFirst = 0, unixnuLast = 0;
+   uint64_t userdataFirst = 0, userdataLast = 0;
+   for (uint32_t index = 0; index < count; index++) {
+@@ -135,7 +137,15 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+         return false;
+       }
+     }
+-    if (rootNameEquals (entry, unixnuName, sizeof (unixnuName))) {
++    if (rootNameEquals (entry, macosName, sizeof (macosName))) {
++      if (macosFound) {
++        *why = "duplicate macos partition";
++        return false;
++      }
++      macosFirst = entryFirst;
++      macosLast = entryLast;
++      macosFound = true;
++    } else if (rootNameEquals (entry, unixnuName, sizeof (unixnuName))) {
+       if (unixnuFound) {
+         *why = "duplicate unixnu partition";
+         return false;
+@@ -153,7 +163,10 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+       userdataFound = true;
+     }
+   }
+-  if (unixnuFound) {
++  if (macosFound) {
++    layout->userdataFirst = macosFirst;
++    layout->userdataLast = macosLast;
++  } else if (unixnuFound) {
+     layout->userdataFirst = unixnuFirst;
+     layout->userdataLast = unixnuLast;
+   } else if (userdataFound) {

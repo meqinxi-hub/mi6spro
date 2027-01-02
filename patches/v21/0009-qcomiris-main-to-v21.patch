@@ -1,0 +1,352 @@
+diff --git a/kernel/VtHevcCapabilities.h b/kernel/VtHevcCapabilities.h
+new file mode 100644
+index 0000000..1fc0699
+--- /dev/null
++++ b/kernel/VtHevcCapabilities.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "VtWire.h"
++
++namespace vtwire {
++
++// The decoder list selects the implementation. AVFoundation separately queries
++// HEVC profiles through dcap before opening a decompression session.
++inline void hevcCapabilities(Writer &w, const Header &h, Plist &p) {
++    // Main and Main 10, through level 5.0 (general_level_idc 150, UHD at 30 fps).
++    const int profiles[] = {p.integer(1), p.integer(2)};
++    const int names[] = {p.string("1"), p.string("2")};
++    const int keys[] = {p.string("VTIsHardwareAccelerated"), p.string("VTMaxDecodeLevel"), p.string("VTMaxPlaybackLevel")};
++    const int values[] = {p.boolean(true), p.integer(150), p.integer(150)};
++    const int limits = p.dict(keys, values, 3);
++    const int details[] = {limits, limits};
++    const int fields[] = {p.string("VTSupportedProfiles"), p.string("VTPerProfileSupport")};
++    const int data[] = {p.array(profiles, 2), p.dict(names, details, 2)};
++    w.header(h.type, FlagReply, h.uuid, h.request);
++    w.s32(cc(",err"), 0);
++    w.plist(cc(",dca"), p, p.dict(fields, data, 2));
++}
++
++} // namespace vtwire
+diff --git a/kernel/VtHost.cpp b/kernel/VtHost.cpp
+index 62d6a56..55f53a3 100644
+--- a/kernel/VtHost.cpp
++++ b/kernel/VtHost.cpp
+@@ -7,6 +7,7 @@
+ // (VtWire.h for the format):
+ //   decs   the decoder list: one entry per coded format the iris media decoder offers that VideoToolbox can describe (H.264,
+ //          HEVC). The guest registers each as "paravirtualized:<CMClassImplementationID>" (rating 400, above its software ones).
++//   dcap   HEVC decoder capabilities (,cod the codec type): answered with ,err and ,dca.
+ //   +dec   a decoder instance (,cod the codec type, ,cid the ID): answered with ,err ,ver ,hin.
+ //   dset dcop dsup   properties: taken; the supported list (dsup) names UsingHardwareAcceleratedVideoDecoder alone, which dcop
+ //          answers true (esup/ecop: the encoder's, UsingHardwareAcceleratedVideoEncoder).
+@@ -48,6 +49,7 @@
+ #include <kern/thread.h>
+ #include <stdarg.h>
+ #include "VtWire.h"
++#include "VtHevcCapabilities.h"
+ #include "IrisMedia.h"
+ #include <pexpert/pexpert.h>
+ 
+@@ -1518,6 +1520,8 @@ bool evictNow(Session *s) {
+ void workerMain(void *argument, wait_result_t) {
+     Session *s = static_cast<Session *>(argument);
+     bool idle = false;
++    uint64_t idleTicks;
++    nanoseconds_to_absolutetime(uint64_t(IdleCloseMs) * 1000000, &idleTicks);
+     for (;;) {
+         IOLockLock(s->lock);
+         for (;;) {
+@@ -1527,16 +1531,23 @@ void workerMain(void *argument, wait_result_t) {
+             if (s->stopping || evictNow(s) || s->eventHead != s->eventTail) break;
+             // The lock screen's player reads each clip to its end with a new session and lets the old one go only much later
+             // (its -dec): each held its device session, some 300 MB of the host's memory and one of the reference decoder's eight, until
+-            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin, or given
+-            // none for IdleCloseMs, let its device session go. Only the first now: the player opens the next clip's session ahead,
+-            // gives it its first frame (the clip's one sync sample) and nothing more for seconds -- closed then, it had nothing to
+-            // start again from (11-04). Sessions left open are makeRoom's.
+-            if (sessionQuiet(s) && s->finished && !s->pendingFrames) {
++            // the host ran out (and the reference decoder refused the ninth). A session with every frame handed over after a dfin,
++            // and no frame given for IdleCloseMs, lets its device session go. The player sends a dfin after every frame: closing
++            // at once let the device session go and made the next frame resume it and replay every frame since its sync sample
++            // again, up to MaxReplay where the replay was dropped (12-25). The player also opens the next clip's session ahead:
++            // a frame given, then nothing for seconds -- its replay keeps the sync sample, so it starts again from that (11-04).
++            // Sessions left open are makeRoom's.
++            const bool quiet = sessionQuiet(s) && s->finished && !s->pendingFrames;
++            // Let a device session go only when the frames since its last sync sample are still kept (replayable): let go
++            // without them, the next non-sync frame is handed over dropped, and the player invalidates its decoder (12-25).
++            if (quiet && s->replayable && mach_absolute_time() - s->lastInputAt >= idleTicks) {
+                 idle = true;
+                 break;
+             }
+             AbsoluteTime deadline;
+             clock_interval_to_deadline(IdleCloseMs, kMillisecondScale, &deadline);
++            if (quiet && s->replayable && s->lastInputAt + idleTicks < deadline)
++                deadline = s->lastInputAt + idleTicks;
+             if (!s->decodeOrder && sessionQuiet(s) && s->pendingFrames && s->captureStreaming && !s->idleDrained) {
+                 uint64_t idleFor;
+                 nanoseconds_to_absolutetime(uint64_t(IdleDrainMs) * 1000000, &idleFor);
+@@ -1580,9 +1591,22 @@ void workerMain(void *argument, wait_result_t) {
+             s->finishWanted = s->draining = false;
+             IOLockUnlock(s->lock);
+             if (finish) replyStatus(s->client, h, 0);
++            if (idle) IOLog("vt %u idle close (replay %u)\n", s->v4l2, s->replayCount);
+             if (evicted) logEnd(s, "let go");
+             closeDevice(s);
+             IOLockLock(s->lock);
++            if (s->finishWanted) {
++                // A dfin that came in while the device session was closing (the handler reads workerRunning under this
++                // lock): the worker never reaches answerFinish() again, so answer it here.
++                Header f;
++                f.type = cc("dfin");
++                memcpy(f.uuid, s->uuid, 16);
++                f.request = s->finishRequest;
++                s->finishWanted = s->draining = false;
++                IOLockUnlock(s->lock);
++                replyStatus(s->client, f, 0);
++                IOLockLock(s->lock);
++            }
+             break;
+         }
+         if (s->stopping) break;
+@@ -2781,6 +2805,24 @@ bool av1Offered() {
+     return offered != 0;
+ }
+ 
++void decoderCapabilities(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
++    int32_t codec = 0;
++    if (!(h.flags & FlagRequest)) return;
++    if (!paramS32(m, n, cc(",cod"), codec) || codec != int32_t(cc("hvc1")) ||
++        !hevcOffered() || decoderDevice() == ~0u) {
++        replyStatus(c, h, -12900);
++        return;
++    }
++    Plist *p = new Plist();
++    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(1024));
++    Writer w(buffer, 1024);
++    if (p && buffer) hevcCapabilities(w, h, *p);
++    if (p && buffer && w.ok()) sendToGuest(c, w, buffer);
++    else replyStatus(c, h, -12904);
++    delete p;
++    if (buffer) IOFree(buffer, 1024);
++}
++
+ void decoderList(Client *c, const Header &h) {
+     Plist *p = new Plist();
+     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(4096));
+@@ -3146,6 +3188,9 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
+         return -12911;
+     }
+     s->outputStreaming = true;
++    // A fresh device session can only start at a sync sample: after VideoToolbox invalidated its old decoder, the
++    // player makes a new one in the middle of the stream, and a mid-GOP first frame decodes to nothing (12-25).
++    s->resync = true;
+     s->stopping = false;
+     s->workerRunning = true;
+     if (kernel_thread_start(workerMain, s, &s->worker) != KERN_SUCCESS) { s->workerRunning = false; return refuse(-12904); }
+@@ -3297,6 +3342,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
+     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
+     if (s->resync) {
+         if (!sync && !(s->idleClosed && s->replayable && s->replayCount)) {
++            IOLog("vt %u resync drop %lld (sync %d, idleClosed %d replayable %d replay %u)\n",
++                  s->v4l2, frame, sync, s->idleClosed, s->replayable, s->replayCount);
+             handOverDropped(s, frame, false);
+             vt_host_frames_in = vt_host_frames_in + 1;
+             return 0;
+@@ -3322,6 +3369,8 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
+             IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, frame,
+                   sync ? 0 : s->replayCount);
+         }
++        IOLog("vt %u resync pass %lld (sync %d, idleClosed %d replay %u)\n",
++              s->v4l2, frame, sync, s->idleClosed, s->replayCount);
+         s->resync = false;
+     }
+     if (!s->outputStreaming) return -12902;
+@@ -3583,6 +3632,7 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+     Session *s = findSession(c, h.uuid);
+     switch (h.type) {
+     case cc("decs"): decoderList(c, h); break;
++    case cc("dcap"): decoderCapabilities(c, h, m, n); break;
+     case cc("encs"): encoderList(c, h); break;
+     case cc("+enc"): createDecoder(c, h, m, n); break;
+ #ifdef QCOM_IRIS_ENABLE_ENCODER
+@@ -3711,14 +3761,19 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+         break;
+     }
+     case cc("dfin"):
+-        if (s && s->workerRunning) {
++        if (s) {
+             IOLockLock(s->lock);
+-            s->finishWanted = true;
+-            s->finishRequest = h.request;
+-            clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
+-            s->pendingAtDeadline = s->pendingFrames;
+-            IOLockUnlock(s->lock);
+-            IOLockWakeup(s->lock, &s->events, false);
++            if (s->workerRunning) {
++                s->finishWanted = true;
++                s->finishRequest = h.request;
++                clock_interval_to_deadline(FinishMs, kMillisecondScale, &s->finishDeadline);
++                s->pendingAtDeadline = s->pendingFrames;
++                IOLockUnlock(s->lock);
++                IOLockWakeup(s->lock, &s->events, false);
++            } else {
++                IOLockUnlock(s->lock);
++                replyStatus(c, h, 0);
++            }
+         } else {
+             replyStatus(c, h, 0);
+         }
+diff --git a/src/IrisCore.c b/src/IrisCore.c
+index 94a3016..c25ebc6 100644
+--- a/src/IrisCore.c
++++ b/src/IrisCore.c
+@@ -108,11 +108,19 @@ int qcom_iris_core_init(struct qcom_iris_core *c)
+     c->last_busy_ms = c->ops->now_ms(c->ops->context);
+     /* iris_wait_for_system_response, the lock dropped */
+     if (!c->ops->wait_init(c->ops->context, QCOM_IRIS_RESPONSE_TIMEOUT_MS)) {
+-        c->state = QcomIrisCoreError;
+         note(c, "iris: no answer to the system init");
+-        return -ETIMEDOUT;
++        ret = -ETIMEDOUT;
++        /* If a system_error already arrived and scheduled recovery, let it own cleanup;
++         * otherwise unload firmware and power off now so the core is not wedged in Error. */
++        if (c->state == QcomIrisCoreError) return ret;
++        goto firmware;
+     }
+-    return c->state == QcomIrisCoreInit ? 0 : -EIO;
++    if (c->state != QcomIrisCoreInit) {
++        ret = -EIO;
++        if (c->state == QcomIrisCoreError) return ret;
++        goto firmware;
++    }
++    return 0;
+ firmware:
+     c->ops->unload_firmware(c->ops->context);
+ power:
+@@ -250,9 +258,11 @@ void qcom_iris_core_remove_session(struct qcom_iris_core *c, struct qcom_iris_se
+ /* iris_hfi_gen2_handle_system_error: every session fails, recovery runs after the handler's delay */
+ static void system_error(struct qcom_iris_core *c, uint32_t type)
+ {
++    if (c->state == QcomIrisCoreError) return;
+     c->last_error = type;
+     c->state = QcomIrisCoreError;
+     note(c, "iris: system error");
++    c->ops->signal_init(c->ops->context);
+     for (unsigned i = 0; i < QcomIrisMaxSessions; ++i)
+         if (c->sessions[i]) qcom_iris_session_fail(c->sessions[i], type);
+     c->ops->schedule_recovery(c->ops->context, QCOM_IRIS_RECOVERY_MS);
+@@ -271,8 +281,8 @@ static void handle(struct qcom_iris_core *c, uint32_t size)
+     qcom_iris_system_handle(c->message, &e);
+     if (e.version[0]) {memcpy(c->version, e.version, sizeof c->version); note(c, c->version);}
+     if (e.error) {system_error(c, e.error_type); return;}
+-    /* iris_hfi_gen2_handle_system_init: a failed init leaves the core in error, the waiter is woken either way */
+-    if (e.init_failed) {c->state = QcomIrisCoreError; c->ops->signal_init(c->ops->context);}
++    /* iris_hfi_gen2_handle_system_init: a failed init rolls back cleanly via qcom_iris_core_init */
++    if (e.init_failed) {c->state = QcomIrisCoreDeinit; c->ops->signal_init(c->ops->context);}
+     else if (e.init_done) c->ops->signal_init(c->ops->context);
+ }
+ 
+@@ -307,6 +317,7 @@ bool qcom_iris_core_thread(struct qcom_iris_core *c)
+ 
+ void qcom_iris_core_recover(struct qcom_iris_core *c)
+ {
++    if (c->state != QcomIrisCoreError) return;
+     c->recoveries++;
+     qcom_iris_core_deinit(c);
+     qcom_iris_core_init(c);
+diff --git a/src/IrisHfi.c b/src/IrisHfi.c
+index b8ce521..20f6e56 100644
+--- a/src/IrisHfi.c
++++ b/src/IrisHfi.c
+@@ -12,7 +12,7 @@ static void zero(volatile uint8_t *p, size_t n) {for (size_t i = 0; i < n; ++i)
+ static void barrier(void)
+ {
+     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+-#if defined(__aarch64__) || defined(__arm64__)
++#if defined(__aarch64__) || defined(__arm64__) || defined(__arm__)
+     __asm__ volatile("dsb sy" ::: "memory");
+ #endif
+ }
+diff --git a/tests/core_host.c b/tests/core_host.c
+index 74d6207..5fbfec4 100644
+--- a/tests/core_host.c
++++ b/tests/core_host.c
+@@ -57,7 +57,7 @@ static void fw_write(unsigned q, const uint8_t *message, uint32_t size)
+ }
+ 
+ /* ---- the firmware ---- */
+-static enum {Answer, Refuse, Silent} mode;
++static enum {Answer, Refuse, Silent, WatchdogDuringInit} mode;
+ static unsigned commands, inits, versions, ifpcs, pc_preps;
+ static struct qcom_iris_core core;
+ static void fw_run(void)
+@@ -69,7 +69,7 @@ static void fw_run(void)
+             struct qcom_iris_hfi_writer w;
+             if (p->type == HFI_CMD_INIT) {
+                 ++inits;
+-                if (mode == Silent) continue;
++                if (mode == Silent || mode == WatchdogDuringInit) continue;
+                 qcom_iris_hfi_begin(&w, out, sizeof out, 0, 0);
+                 qcom_iris_hfi_add(&w, HFI_CMD_INIT, mode == Answer ? HFI_FW_FLAGS_SUCCESS : 0, HFI_PAYLOAD_NONE, HFI_PORT_NONE, 0, NULL, 0);
+                 fw_write(QcomIrisMsgQ, out, qcom_iris_hfi_size(&w));
+@@ -105,6 +105,7 @@ static char trace[512];
+ static void step(const char *s) {strcat(trace, s); strcat(trace, " ");}
+ static bool signalled, irq_enabled;
+ static int scheduled_suspend = -1, scheduled_recovery = -1;
++static unsigned recovery_requests;
+ static uint64_t now;
+ static char last_log[160];
+ static int ctrl_on(void *c) {(void)c; step("ctrl-on"); return 0;}
+@@ -122,11 +123,16 @@ static bool wait_init(void *c, unsigned ms)
+     (void)c;
+     assert(ms == 1000);
+     signalled = false;
+-    interrupt(1u << 2);
++    if (mode == WatchdogDuringInit) {
++        irq_enabled = false; /* primary watchdog handler disables the line */
++        interrupt(1u << 3);
++    } else {
++        interrupt(1u << 2);
++    }
+     return signalled;
+ }
+ static void signal_init(void *c) {(void)c; signalled = true;}
+-static void recovery(void *c, unsigned ms) {(void)c; scheduled_recovery = (int)ms;}
++static void recovery(void *c, unsigned ms) {(void)c; ++recovery_requests; scheduled_recovery = (int)ms;}
+ static void suspend_later(void *c, unsigned ms) {(void)c; scheduled_suspend = (int)ms;}
+ static uint64_t now_ms(void *c) {(void)c; return now;}
+ static void log_text(void *c, const char *t) {(void)c; snprintf(last_log, sizeof last_log, "%s", t);}
+@@ -199,11 +205,28 @@ int main(void)
+     qcom_iris_core_deinit(&core);
+     assert(core.state == QcomIrisCoreDeinit && !core.powered);
+     mode = Refuse;
+-    assert(qcom_iris_core_init(&core) == -EIO && core.state == QcomIrisCoreError);
+-    assert(qcom_iris_core_init(&core) == -EINVAL);
++    assert(qcom_iris_core_init(&core) == -EIO);
++    assert(core.state == QcomIrisCoreDeinit && !core.powered && !irq_enabled);
++    mode = Answer;
++    assert(!qcom_iris_core_init(&core) && core.powered && irq_enabled);
+     qcom_iris_core_deinit(&core);
+     mode = Silent;
+-    assert(qcom_iris_core_init(&core) == -ETIMEDOUT && core.state == QcomIrisCoreError);
++    assert(qcom_iris_core_init(&core) == -ETIMEDOUT);
++    assert(core.state == QcomIrisCoreDeinit && !core.powered && !irq_enabled);
++    mode = Answer;
++    assert(!qcom_iris_core_init(&core) && core.powered && irq_enabled);
++    const unsigned recovered = core.recoveries;
++    qcom_iris_core_recover(&core); /* stale scheduled recovery must not reset a healthy core */
++    assert(core.recoveries == recovered && core.state == QcomIrisCoreInit);
++    qcom_iris_core_deinit(&core);
++    mode = WatchdogDuringInit;
++    const unsigned recovery_before = recovery_requests;
++    assert(qcom_iris_core_init(&core) == -EIO && core.state == QcomIrisCoreError);
++    assert(core.powered && !irq_enabled && recovery_requests == recovery_before + 1);
++    assert(!interrupt(1u << 3) && recovery_requests == recovery_before + 1);
++    mode = Answer;
++    qcom_iris_core_recover(&core);
++    assert(core.state == QcomIrisCoreInit && core.powered && irq_enabled);
+     qcom_iris_core_deinit(&core);
+ 
+     /* VPU2 (vpu_gen = 2): core power-off skips VPU3's WRAPPER_CORE_CLOCK_CONFIG clear. */

@@ -1,0 +1,58 @@
+{
+  "UniXNU": {
+    "commit": "e49f7556051f73d7a1395d71957316a40ba4f30c",
+    "subject": "chore(submodules): bump DarwinBoot for Apple Boot Logo splash"
+  },
+  "UniXNU-sheng": {
+    "commit": "c8e611860dea67d6134b8fc98affcb1da23aa898",
+    "subject": "chore(display): update sheng_dpu9_frontend.py pin for GopFramebuffer #37"
+  },
+  "DarwinBoot": {
+    "commit": "9331c3bfb0522b68a07186eb1e14849494233101",
+    "subject": "feat(boot): draw centered anti-aliased Apple Boot Logo and remove green handoff square"
+  },
+  "NativeMetal": {
+    "commit": "2e5987815bb2e4954dd2408b64df5576e0e6c4bd",
+    "subject": "perf(objc): add bounded in-memory NMV2AirMemCache (IR3 LRU) for sandboxed processes"
+  },
+  "ArmCpu": {
+    "commit": "eac4e926033109c84d7afade4a66c56671a1d46e",
+    "subject": "fix(armcpu): raise ARMCPU_SPI_SLOTS from 24 to 64 so camera ICP SPI allocates cleanly (#18)"
+  },
+  "Adreno740": {
+    "commit": "9bf9160945029173f2c64a688f8caed8d74927c5",
+    "subject": "Merge pull request #48 from zus12873/fix/scanout-abort-and-ubwc-lifecycle"
+  },
+  "GopFramebuffer": {
+    "commit": "4191e033c937464cc03bcedd9f71fbfb52d04562",
+    "subject": "fix(display): clear stale standby state when hardware is already awake"
+  },
+  "AppleKeyStoreState": {
+    "commit": "609b1ebb30d0b9c05f8cd49366f27f5488de8891",
+    "subject": "feat(keybag): opt-in unlocked reporting for passcode-less keybags"
+  },
+  "Ath12kWifi": {
+    "commit": "08c570cce0a681a685c6130a2ace7d32a2ff6a16",
+    "subject": "feat(wifi): expose configurable WoW offload features"
+  },
+  "QcomDwc3": {
+    "commit": "78096c892df64f80824ae0d836fc57142bf90ba4",
+    "subject": "fix(xhci): invoke isochronousFilterInterrupt on IR2 and harden lifecycle"
+  },
+  "QcomIris": {
+    "commit": "7cc880c02ae882dad1286563a61e79d234035fdb",
+    "subject": "fix(vthost): keep device sessions across pauses; start a fresh session only at a sync sample"
+  },
+  "QcomCamera": {
+    "commit": "96de4b500c2a796a2d07231f6712dec44e955f99",
+    "subject": "fix(isp): improve color pipeline and output BT.709"
+  },
+  "NativeTouchID": {
+    "commit": "2ccaa14cfb6d44a9b2bf73d72c54a8c8c0f053bf",
+    "subject": "Merge pull request #3 from lihaoyun6/fix/enroll-default-finger-name"
+  },
+  "ShengUfs": {
+    "commit": "a341591eb8815f6710d92523523ff1807bc09149",
+    "subject": "fix(ufs): prefer dual-boot macos GPT partition before unixnu/userdata"
+  }
+}
